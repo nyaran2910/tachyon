@@ -1,7 +1,7 @@
 //! Low-level input hooks on dedicated, isolated threads:
-//! - `tachyon-kb-hook`:    WH_KEYBOARD_LL (keyboard state machine, tap/hold, hotkeys)
-//! - `tachyon-mouse-hook`: WH_MOUSE_LL    (O(1) zero-alloc WM_MOUSEMOVE fast path)
-//! - `tachyon-drag`:       coalesced window move/resize worker for dragAnywhere
+//! - `tachyon-kb-hook`:    WH_KEYBOARD_LL (Karabiner/AHK keyboard state machine, arbitrary custom mods, layers)
+//! - `tachyon-mouse-hook`: WH_MOUSE_LL    (O(1) zero-alloc WM_MOUSEMOVE fast path, X-Mouse multi-behavior button rules, multi-trigger gestures)
+//! - `tachyon-drag`:       coalesced window move/resize worker for dragAnywhere & mouse button window drag
 //!
 //! Isolating the mouse hook from keyboard SendInput and moving SetWindowPos off
 //! WH_MOUSE_LL keeps cursor tracking and window resizing completely lag-free even
@@ -13,13 +13,16 @@ use crate::win::{self, input};
 use crate::zones;
 use parking_lot::Mutex;
 use std::cell::RefCell;
-use std::sync::OnceLock;
+use std::collections::{BTreeMap, HashSet};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::thread::Thread;
+use std::time::Instant;
 use tachyon_core::Action;
-use tachyon_core::action::InternalAction;
-use tachyon_core::engine::{Decision, Effect, Engine, Env, Stroke};
-use tachyon_core::keys::{self, m, vk};
+use tachyon_core::action::{ActionSpec, InternalAction};
+use tachyon_core::config::{MouseMoveMode, RuleOutput};
+use tachyon_core::engine::{Cond, Effect, Engine, Env, Stroke};
+use tachyon_core::keys::{self, KeyTrigger, m, vk};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
@@ -33,15 +36,25 @@ const WM_APP_PAUSE: u32 = WM_APP + 3;
 const WM_APP_RESET: u32 = WM_APP + 4;
 const WM_APP_MOUSE_BTN: u32 = WM_APP + 5;
 const WM_APP_CONSUMED: u32 = WM_APP + 6;
+const WM_APP_LAYER_PUSH: u32 = WM_APP + 7;
+const WM_APP_LAYER_POP: u32 = WM_APP + 8;
+const WM_APP_CONSUME_KEY: u32 = WM_APP + 9;
 
 // Mouse hook thread messages
 const WM_APP_MOUSE_RESET: u32 = WM_APP + 20;
 
 // Bitmask for O(1) WM_MOUSEMOVE fast path
 const FLAG_DRAG: u8 = 1 << 0;
-const FLAG_BTN_GESTURE: u8 = 1 << 1;
-const FLAG_MOD_GESTURE: u8 = 1 << 2;
+const FLAG_BTN_RULE: u8 = 1 << 1;
+const FLAG_KB_GESTURE: u8 = 1 << 2;
 const FLAG_CUSTOM_PTR: u8 = 1 << 3;
+
+// Mouse button bits
+const BTN_L: u32 = 1 << 0;
+const BTN_R: u32 = 1 << 1;
+const BTN_M: u32 = 1 << 2;
+const BTN_X1: u32 = 1 << 3;
+const BTN_X2: u32 = 1 << 4;
 
 static MOUSE_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 static MOUSE_FAST_FLAGS: AtomicU8 = AtomicU8::new(0);
@@ -49,27 +62,95 @@ static MOUSE_FAST_FLAGS: AtomicU8 = AtomicU8::new(0);
 static MODS: AtomicU8 = AtomicU8::new(0);
 /// Published by the keyboard hook thread so the mouse hook only notifies on mouse-down when needed.
 static HAS_PENDING: AtomicBool = AtomicBool::new(false);
+/// True when we need held physical keys / active layers synced to the mouse hook (keyboard gestures or key-modified mouse button rules).
+static SYNC_KB_STATE: AtomicBool = AtomicBool::new(false);
+static HELD_KEYS: Mutex<Vec<u16>> = Mutex::new(Vec::new());
+static ACTIVE_LAYERS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
-/// Pre-parsed mouse config cached on reload (zero string/combo parsing inside WH_MOUSE_LL).
-#[derive(Clone, Copy)]
+/// Keyboard chords active while a mouse button rule is held.
+static ACTIVE_BTN_KB_CHORDS: Mutex<Vec<(u16, RuleOutput)>> = Mutex::new(Vec::new());
+static MOUSE_BTN_RULE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static MOUSE_BTN_CHORDED: AtomicBool = AtomicBool::new(false);
+static MOUSE_BTN_HOLD_LAYER: AtomicBool = AtomicBool::new(false);
+
+/// Compiled keyboard-triggered mouse gesture set (supports ANY key, standard modifiers, or `layer:<name>`).
+#[derive(Clone)]
+struct KbGestureRule {
+    trigger: KbGestureTrigger,
+    threshold_px: u32,
+    bindings: BTreeMap<String, ActionSpec>,
+    cond: Option<Cond>,
+}
+
+#[derive(Clone)]
+enum KbGestureTrigger {
+    Key { mods: u8, keys: Vec<u16> },
+    Layer(usize),
+}
+
+/// Compiled X-Mouse + Karabiner multi-behavior mouse button rule.
+#[derive(Clone)]
+struct BtnRuleCompiled {
+    button_name: String,
+    button_bit: u32,
+    modifier: Option<BtnMod>,
+    tap_ms: u32,
+    drag_threshold_px: u32,
+    on_tap: Option<RuleOutput>,
+    on_move: MouseMoveMode,
+    hold_layer: Option<usize>,
+    on_release: Option<RuleOutput>,
+    mouse_chords: Vec<(MouseChordWith, RuleOutput)>,
+    kb_chords: Vec<(u16, RuleOutput)>,
+    cond: Option<Cond>,
+    is_standalone_gesture: bool,
+}
+
+#[derive(Clone)]
+struct BtnMod {
+    mods: u8,
+    keys: Vec<u16>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MouseChordWith {
+    WheelUp,
+    WheelDown,
+    WheelLeft,
+    WheelRight,
+    Button(u32),
+}
+
+#[derive(Clone, Default)]
 struct MouseCfg {
-    gesture_trigger: Trigger,
+    kb_gestures: Vec<KbGestureRule>,
+    btn_rules: Vec<BtnRuleCompiled>,
     drag_enabled: bool,
     drag_mod_bits: u8,
     drag_resize_right: bool,
 }
 
-static MOUSE_CFG: Mutex<MouseCfg> = Mutex::new(MouseCfg {
-    gesture_trigger: Trigger::None,
-    drag_enabled: false,
-    drag_mod_bits: 0,
-    drag_resize_right: true,
+static MOUSE_CFG: LazyLock<Mutex<Arc<MouseCfg>>> = LazyLock::new(|| {
+    Mutex::new(Arc::new(MouseCfg {
+        kb_gestures: Vec::new(),
+        btn_rules: Vec::new(),
+        drag_enabled: false,
+        drag_mod_bits: 0,
+        drag_resize_right: true,
+    }))
 });
 
-/// Modifier-triggered mouse gesture track shared between kb hook (key up/down) and mouse hook (move).
-static MOD_GESTURE: Mutex<Option<Track>> = Mutex::new(None);
+#[derive(Clone, Copy)]
+struct KbGestureTrack {
+    rule_idx: usize,
+    start: POINT,
+    last: POINT,
+}
 
-// Coalesced dragAnywhere state (written lock-free by WH_MOUSE_LL, consumed by `tachyon-drag`).
+/// Keyboard-triggered mouse gesture track shared between kb hook (key up/down) and mouse hook (move).
+static KB_GESTURE_TRACK: Mutex<Option<KbGestureTrack>> = Mutex::new(None);
+
+// Coalesced dragAnywhere / mouse-button-drag state.
 static DRAG_ACTIVE: Mutex<Option<Drag>> = Mutex::new(None);
 static DRAG_PT_X: AtomicI32 = AtomicI32::new(0);
 static DRAG_PT_Y: AtomicI32 = AtomicI32::new(0);
@@ -78,24 +159,38 @@ static DRAG_THREAD: OnceLock<Thread> = OnceLock::new();
 
 thread_local! {
     static ENGINE: RefCell<Engine> = RefCell::new(Engine::new());
+    static SWALLOWED_MOUSE_CHORD_KEYS: RefCell<HashSet<u16>> = RefCell::new(HashSet::new());
     static MOUSE: RefCell<MouseState> = RefCell::new(MouseState::default());
     static TIMER: RefCell<usize> = const { RefCell::new(0) };
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BtnPhase {
+    Pending,
+    Panning,
+    Gesturing,
+    WindowDragging,
+    Chorded,
+}
+
+struct ActiveBtnRule {
+    rule: BtnRuleCompiled,
+    down_at: Instant,
+    start: POINT,
+    last: POINT,
+    phase: BtnPhase,
+    pan_acc: (f64, f64),
 }
 
 #[derive(Default)]
 struct MouseState {
     buttons: u32,
-    button_gesture: Option<Track>,
+    swallowed_chord_btns: u32,
+    active_btn: Option<ActiveBtnRule>,
     drag_button: u32,
     wheel_acc: f64,
     hwheel_acc: f64,
     ptr_acc: (f64, f64),
-}
-
-#[derive(Clone, Copy)]
-struct Track {
-    start: POINT,
-    last: POINT,
 }
 
 #[derive(Clone, Copy)]
@@ -105,14 +200,6 @@ struct Drag {
     start: RECT,
     resize: Option<(bool, bool)>,
     restore_maximized: bool,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Trigger {
-    Mod(u8),
-    RButton,
-    MButton,
-    None,
 }
 
 fn set_fast_flag(bit: u8, on: bool) {
@@ -127,22 +214,212 @@ pub fn set_custom_pointer_active(on: bool) {
     set_fast_flag(FLAG_CUSTOM_PTR, on);
 }
 
+fn parse_btn_bit(name: &str) -> Option<(&'static str, u32)> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "lbutton" | "left" => Some(("LButton", BTN_L)),
+        "rbutton" | "right" => Some(("RButton", BTN_R)),
+        "mbutton" | "middle" => Some(("MButton", BTN_M)),
+        "xbutton1" | "x1" | "back" => Some(("XButton1", BTN_X1)),
+        "xbutton2" | "x2" | "forward" => Some(("XButton2", BTN_X2)),
+        _ => None,
+    }
+}
+
+fn parse_kb_trigger(s: &str, compiled: &tachyon_core::engine::Compiled) -> Option<KbGestureTrigger> {
+    let t = s.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if let Some(layer_name) = t.strip_prefix("layer:") {
+        let idx = compiled.layer_index(layer_name.trim())?;
+        return Some(KbGestureTrigger::Layer(idx));
+    }
+    let parsed = KeyTrigger::parse(t).ok()?;
+    let mut mods = parsed.mods;
+    let mut keys = parsed.extra_mods;
+    if parsed.key != 0 {
+        if let Some(bit) = keys::modifier_bit(parsed.key) {
+            mods |= bit;
+        } else if !keys.contains(&parsed.key) {
+            keys.push(parsed.key);
+        }
+    }
+    keys.sort_unstable();
+    if mods == 0 && keys.is_empty() {
+        return None;
+    }
+    Some(KbGestureTrigger::Key { mods, keys })
+}
+
+fn parse_btn_mod(s: &str) -> Option<BtnMod> {
+    let t = s.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let parsed = KeyTrigger::parse(t).ok()?;
+    let mut mods = parsed.mods;
+    let mut keys = parsed.extra_mods;
+    if parsed.key != 0 {
+        if let Some(bit) = keys::modifier_bit(parsed.key) {
+            mods |= bit;
+        } else if !keys.contains(&parsed.key) {
+            keys.push(parsed.key);
+        }
+    }
+    keys.sort_unstable();
+    if mods == 0 && keys.is_empty() {
+        None
+    } else {
+        Some(BtnMod { mods, keys })
+    }
+}
+
 fn refresh_mouse_cfg() {
     let cfg = APP.config.load();
-    let g = &cfg.mouse.gestures;
-    let gesture_trigger = if !cfg.mouse.enabled || !g.enabled {
-        Trigger::None
-    } else {
-        match g.trigger.to_ascii_lowercase().as_str() {
-            "rbutton" | "right" => Trigger::RButton,
-            "mbutton" | "middle" => Trigger::MButton,
-            "shift" => Trigger::Mod(m::SHIFT),
-            "ctrl" | "control" => Trigger::Mod(m::CTRL),
-            "alt" => Trigger::Mod(m::ALT),
-            "win" => Trigger::Mod(m::WIN),
-            _ => Trigger::None,
+    let compiled = APP.compiled.load();
+    let mut dummy_warn = vec![];
+
+    // 1. Keyboard-triggered mouse gestures (unlimited triggers in cfg.keyboard.gestures + legacy modifier gesture)
+    let mut kb_gestures = vec![];
+    if cfg.keyboard.enabled {
+        for (i, g) in cfg.keyboard.gestures.iter().enumerate() {
+            if !g.enabled || g.bindings.is_empty() {
+                continue;
+            }
+            if let Some(trigger) = parse_kb_trigger(&g.trigger, &compiled) {
+                kb_gestures.push(KbGestureRule {
+                    trigger,
+                    threshold_px: g.threshold_px.max(10),
+                    bindings: g.bindings.clone(),
+                    cond: g.when.as_ref().map(|w| Cond::from_when(w, &mut dummy_warn, &format!("keyboard.gestures[{i}]"))),
+                });
+            }
         }
-    };
+    }
+    // Legacy cfg.mouse.gestures if trigger is a keyboard modifier
+    if cfg.mouse.enabled && cfg.mouse.gestures.enabled && !cfg.mouse.gestures.bindings.is_empty() {
+        if parse_btn_bit(&cfg.mouse.gestures.trigger).is_none() {
+            if let Some(trigger) = parse_kb_trigger(&cfg.mouse.gestures.trigger, &compiled) {
+                kb_gestures.push(KbGestureRule {
+                    trigger,
+                    threshold_px: cfg.mouse.gestures.threshold_px.max(10),
+                    bindings: cfg.mouse.gestures.bindings.clone(),
+                    cond: None,
+                });
+            }
+        }
+    }
+
+    // 2. X-Mouse + Karabiner button rules + standalone mouse gesture sets
+    let mut btn_rules = vec![];
+    let mut needs_kb_sync = !kb_gestures.is_empty();
+
+    if cfg.mouse.enabled {
+        for (i, r) in cfg.mouse.button_rules.iter().enumerate() {
+            if !r.enabled {
+                continue;
+            }
+            let Some((bname, bbit)) = parse_btn_bit(&r.button) else {
+                continue;
+            };
+            let modifier = r.modifier.as_deref().and_then(parse_btn_mod);
+            if modifier.as_ref().is_some_and(|m| !m.keys.is_empty()) {
+                needs_kb_sync = true;
+            }
+            let hold_layer = r
+                .hold_layer
+                .as_deref()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .and_then(|l| compiled.layer_index(l));
+            let mut mouse_chords = vec![];
+            let mut kb_chords = vec![];
+            for ch in &r.chords {
+                let w = ch.with.trim();
+                match w.to_ascii_lowercase().as_str() {
+                    "wheelup" => mouse_chords.push((MouseChordWith::WheelUp, ch.output.clone())),
+                    "wheeldown" => mouse_chords.push((MouseChordWith::WheelDown, ch.output.clone())),
+                    "wheelleft" => mouse_chords.push((MouseChordWith::WheelLeft, ch.output.clone())),
+                    "wheelright" => mouse_chords.push((MouseChordWith::WheelRight, ch.output.clone())),
+                    _ => {
+                        if let Some((_, cbit)) = parse_btn_bit(w) {
+                            mouse_chords.push((MouseChordWith::Button(cbit), ch.output.clone()));
+                        } else if let Some(vkc) = keys::vk_from_name(w) {
+                            kb_chords.push((vkc, ch.output.clone()));
+                        }
+                    }
+                }
+            }
+            btn_rules.push(BtnRuleCompiled {
+                button_name: bname.to_string(),
+                button_bit: bbit,
+                modifier,
+                tap_ms: r.tap_ms.clamp(50, 2000),
+                drag_threshold_px: r.drag_threshold_px.max(2),
+                on_tap: r.on_tap.clone(),
+                on_move: r.on_move.clone(),
+                hold_layer,
+                on_release: r.on_release.clone(),
+                mouse_chords,
+                kb_chords,
+                cond: r.when.as_ref().map(|w| Cond::from_when(w, &mut dummy_warn, &format!("mouse.buttonRules[{i}]"))),
+                is_standalone_gesture: false,
+            });
+        }
+
+        // Standalone mouse gesture sets (cfg.mouse.gesture_sets)
+        for (i, g) in cfg.mouse.gesture_sets.iter().enumerate() {
+            if !g.enabled || g.bindings.is_empty() {
+                continue;
+            }
+            let Some((bname, bbit)) = parse_btn_bit(&g.trigger) else {
+                continue;
+            };
+            btn_rules.push(BtnRuleCompiled {
+                button_name: bname.to_string(),
+                button_bit: bbit,
+                modifier: None,
+                tap_ms: 450,
+                drag_threshold_px: 8,
+                on_tap: None,
+                on_move: MouseMoveMode::Gesture {
+                    threshold_px: g.threshold_px.max(10),
+                    bindings: g.bindings.clone(),
+                },
+                hold_layer: None,
+                on_release: None,
+                mouse_chords: vec![],
+                kb_chords: vec![],
+                cond: g.when.as_ref().map(|w| Cond::from_when(w, &mut dummy_warn, &format!("mouse.gestureSets[{i}]"))),
+                is_standalone_gesture: true,
+            });
+        }
+
+        // Legacy cfg.mouse.gestures if trigger is a mouse button
+        if cfg.mouse.gestures.enabled && !cfg.mouse.gestures.bindings.is_empty() {
+            if let Some((bname, bbit)) = parse_btn_bit(&cfg.mouse.gestures.trigger) {
+                btn_rules.push(BtnRuleCompiled {
+                    button_name: bname.to_string(),
+                    button_bit: bbit,
+                    modifier: None,
+                    tap_ms: 450,
+                    drag_threshold_px: 8,
+                    on_tap: None,
+                    on_move: MouseMoveMode::Gesture {
+                        threshold_px: cfg.mouse.gestures.threshold_px.max(10),
+                        bindings: cfg.mouse.gestures.bindings.clone(),
+                    },
+                    hold_layer: None,
+                    on_release: None,
+                    mouse_chords: vec![],
+                    kb_chords: vec![],
+                    cond: None,
+                    is_standalone_gesture: true,
+                });
+            }
+        }
+    }
+
     let da = &cfg.window_manager.drag_anywhere;
     let drag_mod_bits = if cfg.mouse.enabled && da.enabled {
         keys::Combo::parse(&da.modifier)
@@ -152,13 +429,17 @@ fn refresh_mouse_cfg() {
     } else {
         0
     };
-    *MOUSE_CFG.lock() = MouseCfg {
-        gesture_trigger,
+
+    let has_kb_gest = !kb_gestures.is_empty();
+    SYNC_KB_STATE.store(needs_kb_sync, Ordering::Relaxed);
+    *MOUSE_CFG.lock() = Arc::new(MouseCfg {
+        kb_gestures,
+        btn_rules,
         drag_enabled: cfg.mouse.enabled && da.enabled && drag_mod_bits != 0,
         drag_mod_bits,
         drag_resize_right: da.resize_with_right_button,
-    };
-    set_fast_flag(FLAG_MOD_GESTURE, matches!(gesture_trigger, Trigger::Mod(_)));
+    });
+    set_fast_flag(FLAG_KB_GESTURE, has_kb_gest);
 }
 
 pub fn start() {
@@ -208,11 +489,35 @@ fn start_kb_thread() {
                             publish_engine_flags(&eng);
                             eff
                         });
-                        *MOD_GESTURE.lock() = None;
+                        SWALLOWED_MOUSE_CHORD_KEYS.with(|s| s.borrow_mut().clear());
+                        *KB_GESTURE_TRACK.lock() = None;
                         apply(e);
                     }
                     WM_APP_LAYER => {
-                        ENGINE.with(|eng| eng.borrow_mut().toggle_layer(msg.wParam.0));
+                        ENGINE.with(|eng| {
+                            let mut eng = eng.borrow_mut();
+                            eng.toggle_layer(msg.wParam.0);
+                            publish_engine_flags(&eng);
+                        });
+                    }
+                    WM_APP_LAYER_PUSH => {
+                        ENGINE.with(|eng| {
+                            let mut eng = eng.borrow_mut();
+                            eng.push_external_layer(msg.wParam.0);
+                            publish_engine_flags(&eng);
+                        });
+                    }
+                    WM_APP_LAYER_POP => {
+                        ENGINE.with(|eng| {
+                            let mut eng = eng.borrow_mut();
+                            eng.pop_external_layer(msg.wParam.0);
+                            publish_engine_flags(&eng);
+                        });
+                    }
+                    WM_APP_CONSUME_KEY => {
+                        ENGINE.with(|eng| {
+                            eng.borrow_mut().mark_key_consumed(msg.wParam.0 as u16);
+                        });
                     }
                     WM_APP_PAUSE => {
                         let p = msg.wParam.0 != 0;
@@ -222,7 +527,7 @@ fn start_kb_thread() {
                             publish_engine_flags(&eng);
                             eff
                         });
-                        *MOD_GESTURE.lock() = None;
+                        *KB_GESTURE_TRACK.lock() = None;
                         apply(e);
                         set_paused_state(p);
                     }
@@ -271,16 +576,25 @@ fn start_mouse_thread() {
                     WM_APP_MOUSE_RESET => {
                         MOUSE.with(|st| {
                             let mut st = st.borrow_mut();
+                            if let Some(active) = st.active_btn.take() {
+                                if let Some(li) = active.rule.hold_layer {
+                                    post_kb(WM_APP_LAYER_POP, li);
+                                }
+                            }
                             st.buttons = 0;
-                            st.button_gesture = None;
+                            st.swallowed_chord_btns = 0;
                             st.drag_button = 0;
                             st.wheel_acc = 0.0;
                             st.hwheel_acc = 0.0;
                             st.ptr_acc = (0.0, 0.0);
                         });
+                        ACTIVE_BTN_KB_CHORDS.lock().clear();
+                        MOUSE_BTN_RULE_ACTIVE.store(false, Ordering::Relaxed);
+                        MOUSE_BTN_CHORDED.store(false, Ordering::Relaxed);
+                        MOUSE_BTN_HOLD_LAYER.store(false, Ordering::Relaxed);
                         *DRAG_ACTIVE.lock() = None;
-                        *MOD_GESTURE.lock() = None;
-                        set_fast_flag(FLAG_DRAG | FLAG_BTN_GESTURE, false);
+                        *KB_GESTURE_TRACK.lock() = None;
+                        set_fast_flag(FLAG_DRAG | FLAG_BTN_RULE, false);
                     }
                     _ => {
                         let _ = TranslateMessage(&msg);
@@ -342,6 +656,10 @@ fn wake_drag_worker() {
 fn publish_engine_flags(eng: &Engine) {
     MODS.store(eng.mods(), Ordering::Relaxed);
     HAS_PENDING.store(eng.has_pending(), Ordering::Relaxed);
+    if SYNC_KB_STATE.load(Ordering::Relaxed) {
+        *HELD_KEYS.lock() = eng.held_physical_keys();
+        *ACTIVE_LAYERS.lock() = eng.active_layers();
+    }
 }
 
 fn post_kb(msg: u32, w: usize) {
@@ -368,8 +686,6 @@ pub fn notify_reload() {
     post_mouse(WM_APP_MOUSE_RESET, 0);
 }
 
-/// Immediately release any tracked keys/modifiers and reset hook state
-/// (called on Lock/Unlock, UAC/Secure Desktop switch, KeyCapture start/stop).
 pub fn reset_state() {
     post_kb(WM_APP_RESET, 0);
     post_mouse(WM_APP_MOUSE_RESET, 0);
@@ -447,6 +763,26 @@ fn apply(effects: Vec<Effect>) {
     }
 }
 
+fn run_rule_output(out: &RuleOutput) {
+    match out {
+        RuleOutput::None => {}
+        RuleOutput::Key { key } => {
+            if let Ok(c) = keys::Combo::parse(key) {
+                dispatch(Job::Action(Action::KeysSend { keys: c.to_string() }));
+            }
+        }
+        RuleOutput::Send { keys: s } => {
+            dispatch(Job::Action(Action::KeysSend { keys: s.clone() }));
+        }
+        RuleOutput::Action { action } => {
+            dispatch(Job::Action(action.0.clone()));
+        }
+        RuleOutput::Layer { layer, .. } => {
+            dispatch(Job::Action(Action::LayerToggle { layer: layer.clone() }));
+        }
+    }
+}
+
 fn char_for(hkl: isize) -> impl Fn(u16, bool) -> Option<char> {
     move |v: u16, shift: bool| {
         let r = unsafe { MapVirtualKeyExW(v as u32, MAPVK_VK_TO_CHAR, Some(HKL(hkl as *mut _))) };
@@ -477,13 +813,42 @@ unsafe extern "system" fn kb_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
             dispatch(Job::KeyEvent { vk: vkc, down });
         }
         if capture {
-            // recording a shortcut in settings: nothing else sees key-downs;
-            // key-ups pass through so the OS never keeps a key stuck.
             if down {
                 return LRESULT(1);
             }
             return CallNextHookEx(None, code, wparam, lparam);
         }
+
+        // Check active mouse-button + keyboard simultaneous chords first
+        if !down {
+            let was_swallowed = SWALLOWED_MOUSE_CHORD_KEYS.with(|s| s.borrow_mut().remove(&vkc));
+            if was_swallowed {
+                return LRESULT(1);
+            }
+        } else if MOUSE_BTN_RULE_ACTIVE.load(Ordering::Relaxed) {
+            let hit = {
+                let chords = ACTIVE_BTN_KB_CHORDS.lock();
+                chords.iter().find(|(k, _)| *k == vkc).map(|(_, o)| o.clone())
+            };
+            if let Some(out) = hit {
+                MOUSE_BTN_CHORDED.store(true, Ordering::Relaxed);
+                SWALLOWED_MOUSE_CHORD_KEYS.with(|s| {
+                    s.borrow_mut().insert(vkc);
+                });
+                run_rule_output(&out);
+                return LRESULT(1);
+            }
+        }
+
+        // Evaluate keyboard-triggered mouse gesture BEFORE key_up so we can mark trigger key consumed
+        let mut gesture_fired_vk = false;
+        if !down && MOUSE_FAST_FLAGS.load(Ordering::Relaxed) & FLAG_KB_GESTURE != 0 {
+            gesture_fired_vk = try_finish_kb_gesture_on_key_up(vkc);
+        } else if down && MOUSE_FAST_FLAGS.load(Ordering::Relaxed) & FLAG_KB_GESTURE != 0 {
+            // Pressing any non-trigger key cancels any in-progress keyboard gesture
+            cancel_kb_gesture_if_other_key(vkc);
+        }
+
         let compiled = APP.compiled.load();
         let fg = APP.foreground.load();
         let cf = char_for(APP.foreground_hkl.load(Ordering::Relaxed));
@@ -494,13 +859,30 @@ unsafe extern "system" fn kb_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
         };
         let mut decision = ENGINE.with(|eng| {
             let mut eng = eng.borrow_mut();
+            if gesture_fired_vk {
+                eng.mark_key_consumed(vkc);
+            }
             let d = eng.on_key(&compiled, vkc, down, &env);
             publish_engine_flags(&eng);
             d
         });
-        if MOUSE_FAST_FLAGS.load(Ordering::Relaxed) & FLAG_MOD_GESTURE != 0 {
-            gesture_key(vkc, down, &mut decision);
+
+        // If a mouse button hold-layer was active and this key triggered something, mark mouse button chorded
+        if down && MOUSE_BTN_HOLD_LAYER.load(Ordering::Relaxed) && decision.suppress {
+            MOUSE_BTN_CHORDED.store(true, Ordering::Relaxed);
         }
+
+        if gesture_fired_vk {
+            if let Some(bit) = keys::modifier_bit(vkc) {
+                if bit & (m::ALT | m::WIN) != 0 && !decision.suppress {
+                    decision.suppress = true;
+                    decision
+                        .effects
+                        .push(Effect::Inject(vec![Stroke::down(vk::MASK), Stroke::up(vk::MASK), Stroke::up(vkc)]));
+                }
+            }
+        }
+
         let suppress = decision.suppress;
         apply(decision.effects);
         if suppress {
@@ -520,25 +902,6 @@ fn direction(dx: i32, dy: i32) -> &'static str {
     NAMES[(((a + 22.5) / 45.0) as usize) % 8]
 }
 
-/// Evaluate a finished gesture; returns true if an action fired.
-fn finish_gesture(t: Track) -> bool {
-    let cfg = APP.config.load();
-    let dx = t.last.x - t.start.x;
-    let dy = t.last.y - t.start.y;
-    let dist = ((dx * dx + dy * dy) as f64).sqrt();
-    if dist < cfg.mouse.gestures.threshold_px.max(10) as f64 {
-        return false;
-    }
-    let dir = direction(dx, dy);
-    if let Some(a) = cfg.mouse.gestures.bindings.get(dir) {
-        dispatch(Job::Osd(format!("Gesture · {}", arrow(dir))));
-        dispatch(Job::Action(a.0.clone()));
-        true
-    } else {
-        false
-    }
-}
-
 fn arrow(dir: &str) -> &'static str {
     match dir {
         "Up" => "↑",
@@ -552,37 +915,86 @@ fn arrow(dir: &str) -> &'static str {
     }
 }
 
-fn gesture_key(vkc: u16, down: bool, decision: &mut Decision) {
-    let Trigger::Mod(bit) = MOUSE_CFG.lock().gesture_trigger else {
-        return;
-    };
-    let is_trigger = keys::modifier_bit(vkc) == Some(bit);
-    let mut g = MOD_GESTURE.lock();
-    if down {
-        if !is_trigger {
-            *g = None;
-        }
-        return;
+fn fire_gesture_bindings(start: POINT, last: POINT, threshold_px: u32, bindings: &BTreeMap<String, ActionSpec>) -> bool {
+    let dx = last.x - start.x;
+    let dy = last.y - start.y;
+    let dist = ((dx * dx + dy * dy) as f64).sqrt();
+    if dist < threshold_px.max(10) as f64 {
+        return false;
     }
-    if !is_trigger {
-        return;
+    let dir = direction(dx, dy);
+    if let Some(a) = bindings.get(dir) {
+        dispatch(Job::Osd(format!("Gesture · {}", arrow(dir))));
+        dispatch(Job::Action(a.0.clone()));
+        true
+    } else {
+        false
     }
-    if let Some(t) = g.take() {
-        drop(g);
-        if !zones::is_active() && finish_gesture(t) {
-            if bit & (m::ALT | m::WIN) != 0 {
-                let mask = vec![Stroke::down(vk::MASK), Stroke::up(vk::MASK)];
-                if decision.suppress {
-                    decision.effects.insert(0, Effect::Inject(mask));
-                } else {
-                    decision.suppress = true;
-                    let mut s = mask;
-                    s.push(Stroke::up(vkc));
-                    decision.effects.push(Effect::Inject(s));
+}
+
+fn kb_trigger_matches(trig: &KbGestureTrigger, mods: u8, held_keys: &[u16], active_layers: &[usize]) -> bool {
+    match trig {
+        KbGestureTrigger::Layer(idx) => active_layers.contains(idx),
+        KbGestureTrigger::Key { mods: want_m, keys: want_k } => {
+            if *want_m != 0 && (mods & *want_m) != *want_m {
+                return false;
+            }
+            for k in want_k {
+                if !held_keys.contains(k) {
+                    return false;
                 }
             }
+            true
         }
     }
+}
+
+fn kb_trigger_contains_vk(trig: &KbGestureTrigger, vkc: u16) -> bool {
+    match trig {
+        KbGestureTrigger::Layer(_) => true,
+        KbGestureTrigger::Key { mods, keys } => {
+            if let Some(bit) = keys::modifier_bit(vkc) {
+                if *mods & bit != 0 {
+                    return true;
+                }
+            }
+            keys.contains(&vkc)
+        }
+    }
+}
+
+fn cancel_kb_gesture_if_other_key(vkc: u16) {
+    let mut tr = KB_GESTURE_TRACK.lock();
+    let Some(t) = *tr else { return };
+    let mcfg = MOUSE_CFG.lock().clone();
+    let keep = mcfg
+        .kb_gestures
+        .get(t.rule_idx)
+        .is_some_and(|r| kb_trigger_contains_vk(&r.trigger, vkc));
+    if !keep {
+        *tr = None;
+    }
+}
+
+fn try_finish_kb_gesture_on_key_up(vkc: u16) -> bool {
+    let track = {
+        let mut tr = KB_GESTURE_TRACK.lock();
+        let Some(t) = *tr else { return false };
+        let mcfg = MOUSE_CFG.lock().clone();
+        let Some(rule) = mcfg.kb_gestures.get(t.rule_idx) else {
+            *tr = None;
+            return false;
+        };
+        if !kb_trigger_contains_vk(&rule.trigger, vkc) {
+            return false;
+        }
+        *tr = None;
+        (t, rule.threshold_px, rule.bindings.clone())
+    };
+    if zones::is_active() {
+        return false;
+    }
+    fire_gesture_bindings(track.0.start, track.0.last, track.1, &track.2)
 }
 
 // ============================================================================ mouse
@@ -594,7 +1006,7 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
         }
         let msg = wparam.0 as u32;
         // Ultra-fast O(1) path for WM_MOUSEMOVE: zero locks, zero heap allocs, zero syscalls
-        // when no drag, gesture, or custom pointer scaling is active.
+        // when no drag, button rule, keyboard gesture, or custom pointer scaling is active.
         if msg == WM_MOUSEMOVE && MOUSE_FAST_FLAGS.load(Ordering::Relaxed) == 0 {
             return CallNextHookEx(None, code, wparam, lparam);
         }
@@ -602,7 +1014,7 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
         if ms.flags & LLMHF_INJECTED != 0 || APP.hooks_paused.load(Ordering::Relaxed) {
             return CallNextHookEx(None, code, wparam, lparam);
         }
-        // Fast path for active dragAnywhere: just record latest cursor coords and wake worker.
+        // Fast path for active dragAnywhere / window-drag: just record latest cursor coords and wake worker.
         if msg == WM_MOUSEMOVE && MOUSE_FAST_FLAGS.load(Ordering::Relaxed) & FLAG_DRAG != 0 {
             DRAG_PT_X.store(ms.pt.x, Ordering::Relaxed);
             DRAG_PT_Y.store(ms.pt.y, Ordering::Relaxed);
@@ -619,69 +1031,239 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
     }
 }
 
-fn button_bit(msg: u32) -> u32 {
+fn button_bit_from_msg(msg: u32, mouse_data: u32) -> u32 {
     match msg {
-        WM_LBUTTONDOWN | WM_LBUTTONUP => 1,
-        WM_RBUTTONDOWN | WM_RBUTTONUP => 2,
-        WM_MBUTTONDOWN | WM_MBUTTONUP => 4,
-        WM_XBUTTONDOWN | WM_XBUTTONUP => 8,
+        WM_LBUTTONDOWN | WM_LBUTTONUP => BTN_L,
+        WM_RBUTTONDOWN | WM_RBUTTONUP => BTN_R,
+        WM_MBUTTONDOWN | WM_MBUTTONUP => BTN_M,
+        WM_XBUTTONDOWN | WM_XBUTTONUP => {
+            let xbtn = (mouse_data >> 16) as u16;
+            if xbtn == 1 {
+                BTN_X1
+            } else if xbtn == 2 {
+                BTN_X2
+            } else {
+                0
+            }
+        }
         _ => 0,
     }
+}
+
+fn btn_mod_matches(m: &Option<BtnMod>) -> bool {
+    let Some(m) = m else { return true };
+    let mods = MODS.load(Ordering::Relaxed);
+    if m.mods != 0 && (mods & m.mods) != m.mods {
+        return false;
+    }
+    if !m.keys.is_empty() {
+        let held = HELD_KEYS.lock();
+        for k in &m.keys {
+            if !held.contains(k) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn handle_mouse(st: &mut MouseState, msg: u32, ms: &MSLLHOOKSTRUCT) -> bool {
     let pt = ms.pt;
     match msg {
         WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
-            let bit = button_bit(msg);
+            let bit = button_bit_from_msg(msg, ms.mouseData);
+            if bit == 0 {
+                return false;
+            }
             st.buttons |= bit;
             if HAS_PENDING.load(Ordering::Relaxed) {
                 post_kb(WM_APP_MOUSE_BTN, 0);
             }
-            if MOUSE_FAST_FLAGS.load(Ordering::Relaxed) & FLAG_MOD_GESTURE != 0 {
-                *MOD_GESTURE.lock() = None;
+            if MOUSE_FAST_FLAGS.load(Ordering::Relaxed) & FLAG_KB_GESTURE != 0 {
+                *KB_GESTURE_TRACK.lock() = None;
             }
-            let mcfg = *MOUSE_CFG.lock();
+
+            // 1. If a mouse button rule is ALREADY held, check simultaneous mouse-button chords!
+            if let Some(active) = st.active_btn.as_mut() {
+                if let Some((_, out)) = active
+                    .rule
+                    .mouse_chords
+                    .iter()
+                    .find(|(w, _)| *w == MouseChordWith::Button(bit))
+                {
+                    let out = out.clone();
+                    active.phase = BtnPhase::Chorded;
+                    st.swallowed_chord_btns |= bit;
+                    run_rule_output(&out);
+                    return true;
+                }
+                return false;
+            }
+
+            let mcfg = MOUSE_CFG.lock().clone();
+
+            // 2. DragAnywhere (Win + left/right drag)
             if mcfg.drag_enabled && st.drag_button == 0 {
-                let want = msg == WM_LBUTTONDOWN || (msg == WM_RBUTTONDOWN && mcfg.drag_resize_right);
+                let want = bit == BTN_L || (bit == BTN_R && mcfg.drag_resize_right);
                 let mods = MODS.load(Ordering::Relaxed);
-                if want && mods & mcfg.drag_mod_bits == mcfg.drag_mod_bits && start_drag(st, msg, pt) {
+                if want && (mods & mcfg.drag_mod_bits) == mcfg.drag_mod_bits && start_drag_kind(st, bit, pt, bit == BTN_R) {
                     post_kb(WM_APP_CONSUMED, 0);
                     return true;
                 }
             }
-            let trig = mcfg.gesture_trigger;
-            if (trig == Trigger::RButton && msg == WM_RBUTTONDOWN) || (trig == Trigger::MButton && msg == WM_MBUTTONDOWN) {
-                if st.buttons == bit {
-                    st.button_gesture = Some(Track { start: pt, last: pt });
-                    set_fast_flag(FLAG_BTN_GESTURE, true);
+
+            // 3. X-Mouse + Karabiner MouseButtonRules (and standalone mouse gesture sets)
+            if !mcfg.btn_rules.is_empty() && st.buttons == bit {
+                let fg = APP.foreground.load();
+                let matched = mcfg.btn_rules.iter().find(|r| {
+                    r.button_bit == bit
+                        && btn_mod_matches(&r.modifier)
+                        && r.cond.as_ref().map(|c| c.matches(&fg)).unwrap_or(true)
+                });
+                if let Some(rule) = matched.cloned() {
+                    if let Some(bm) = &rule.modifier {
+                        if bm.mods & (m::ALT | m::WIN) != 0 {
+                            post_kb(WM_APP_CONSUMED, 0);
+                        }
+                        for &k in &bm.keys {
+                            post_kb(WM_APP_CONSUME_KEY, k as usize);
+                        }
+                    }
+                    if let Some(li) = rule.hold_layer {
+                        MOUSE_BTN_HOLD_LAYER.store(true, Ordering::Relaxed);
+                        post_kb(WM_APP_LAYER_PUSH, li);
+                    } else {
+                        MOUSE_BTN_HOLD_LAYER.store(false, Ordering::Relaxed);
+                    }
+                    if !rule.kb_chords.is_empty() {
+                        *ACTIVE_BTN_KB_CHORDS.lock() = rule.kb_chords.clone();
+                        MOUSE_BTN_RULE_ACTIVE.store(true, Ordering::Relaxed);
+                    } else {
+                        ACTIVE_BTN_KB_CHORDS.lock().clear();
+                        MOUSE_BTN_RULE_ACTIVE.store(false, Ordering::Relaxed);
+                    }
+                    MOUSE_BTN_CHORDED.store(false, Ordering::Relaxed);
+                    st.active_btn = Some(ActiveBtnRule {
+                        rule,
+                        down_at: Instant::now(),
+                        start: pt,
+                        last: pt,
+                        phase: BtnPhase::Pending,
+                        pan_acc: (0.0, 0.0),
+                    });
+                    set_fast_flag(FLAG_BTN_RULE, true);
                     return true;
                 }
             }
             false
         }
         WM_MOUSEMOVE => {
-            if let Some(t) = st.button_gesture.as_mut() {
-                t.last = pt;
-            }
-            let flags = MOUSE_FAST_FLAGS.load(Ordering::Relaxed);
-            if flags & FLAG_MOD_GESTURE != 0 {
-                if let Trigger::Mod(bit) = MOUSE_CFG.lock().gesture_trigger {
-                    let held = MODS.load(Ordering::Relaxed) & bit != 0;
-                    if held && st.buttons == 0 && !zones::is_active() {
-                        let mut g = MOD_GESTURE.lock();
-                        match g.as_mut() {
-                            Some(t) => t.last = pt,
-                            None => *g = Some(Track { start: pt, last: pt }),
-                        }
-                    } else {
-                        let mut g = MOD_GESTURE.lock();
-                        if g.is_some() {
-                            *g = None;
+            // 1. Active X-Mouse button rule movement (Pan / Gesture / WindowMove / WindowResize)
+            if let Some(active) = st.active_btn.as_mut() {
+                let dx_start = pt.x - active.start.x;
+                let dy_start = pt.y - active.start.y;
+                let dist_sq = (dx_start as i64) * (dx_start as i64) + (dy_start as i64) * (dy_start as i64);
+                let thr_sq = (active.rule.drag_threshold_px as i64).pow(2);
+                match &active.rule.on_move {
+                    MouseMoveMode::Pan {
+                        speed,
+                        reverse,
+                        horizontal,
+                        lock_cursor,
+                    } => {
+                        if active.phase == BtnPhase::Panning || (active.phase == BtnPhase::Pending && dist_sq >= thr_sq) {
+                            active.phase = BtnPhase::Panning;
+                            let (dx, dy) = if *lock_cursor {
+                                (pt.x - active.start.x, pt.y - active.start.y)
+                            } else {
+                                let d = (pt.x - active.last.x, pt.y - active.last.y);
+                                active.last = pt;
+                                d
+                            };
+                            let scale = (*speed).clamp(0.1, 10.0) * 6.0;
+                            let vy = (dy as f64) * scale * if *reverse { 1.0 } else { -1.0 };
+                            let vx = (dx as f64) * scale * if *reverse { -1.0 } else { 1.0 };
+                            active.pan_acc.1 += vy;
+                            let out_y = active.pan_acc.1.trunc();
+                            active.pan_acc.1 -= out_y;
+                            if out_y != 0.0 {
+                                input::wheel(out_y as i32, false);
+                            }
+                            if *horizontal {
+                                active.pan_acc.0 += vx;
+                                let out_x = active.pan_acc.0.trunc();
+                                active.pan_acc.0 -= out_x;
+                                if out_x != 0.0 {
+                                    input::wheel(out_x as i32, true);
+                                }
+                            }
+                            return *lock_cursor;
                         }
                     }
+                    MouseMoveMode::Gesture { threshold_px, .. } => {
+                        active.last = pt;
+                        let g_sq = (*threshold_px as i64).pow(2);
+                        if active.phase == BtnPhase::Pending && dist_sq >= g_sq {
+                            active.phase = BtnPhase::Gesturing;
+                        }
+                    }
+                    MouseMoveMode::WindowMove => {
+                        if active.phase == BtnPhase::Pending && dist_sq >= thr_sq {
+                            let bbit = active.rule.button_bit;
+                            let start_pt = active.start;
+                            active.phase = BtnPhase::WindowDragging;
+                            let _ = start_drag_kind(st, bbit, start_pt, false);
+                        }
+                    }
+                    MouseMoveMode::WindowResize => {
+                        if active.phase == BtnPhase::Pending && dist_sq >= thr_sq {
+                            let bbit = active.rule.button_bit;
+                            let start_pt = active.start;
+                            active.phase = BtnPhase::WindowDragging;
+                            let _ = start_drag_kind(st, bbit, start_pt, true);
+                        }
+                    }
+                    MouseMoveMode::None => {}
                 }
             }
+
+            // 2. Multi-trigger keyboard-triggered mouse gestures
+            let flags = MOUSE_FAST_FLAGS.load(Ordering::Relaxed);
+            if flags & FLAG_KB_GESTURE != 0 && st.buttons == 0 && !zones::is_active() {
+                let mcfg = MOUSE_CFG.lock().clone();
+                let mods = MODS.load(Ordering::Relaxed);
+                let held_keys = HELD_KEYS.lock().clone();
+                let active_layers = ACTIVE_LAYERS.lock().clone();
+                let fg = APP.foreground.load();
+                let matched_idx = mcfg.kb_gestures.iter().position(|r| {
+                    kb_trigger_matches(&r.trigger, mods, &held_keys, &active_layers)
+                        && r.cond.as_ref().map(|c| c.matches(&fg)).unwrap_or(true)
+                });
+                let mut g = KB_GESTURE_TRACK.lock();
+                match (matched_idx, g.as_mut()) {
+                    (Some(idx), Some(t)) if t.rule_idx == idx => {
+                        t.last = pt;
+                    }
+                    (Some(idx), _) => {
+                        *g = Some(KbGestureTrack {
+                            rule_idx: idx,
+                            start: pt,
+                            last: pt,
+                        });
+                    }
+                    (None, Some(_)) => {
+                        *g = None;
+                    }
+                    (None, None) => {}
+                }
+            } else if flags & FLAG_KB_GESTURE != 0 {
+                let mut g = KB_GESTURE_TRACK.lock();
+                if g.is_some() {
+                    *g = None;
+                }
+            }
+
+            // 3. Custom pointer speed/curve pipeline
             if flags & FLAG_CUSTOM_PTR != 0 {
                 if let Some(p) = rawinput::custom_pointer() {
                     let mut cur = POINT::default();
@@ -707,8 +1289,19 @@ fn handle_mouse(st: &mut MouseState, msg: u32, ms: &MSLLHOOKSTRUCT) -> bool {
             false
         }
         WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_XBUTTONUP => {
-            let bit = button_bit(msg);
+            let bit = button_bit_from_msg(msg, ms.mouseData);
+            if bit == 0 {
+                return false;
+            }
             st.buttons &= !bit;
+
+            if st.swallowed_chord_btns & bit != 0 {
+                st.swallowed_chord_btns &= !bit;
+                return true;
+            }
+
+            // End window drag (from DragAnywhere OR from MouseButtonRule WindowMove/Resize)
+            let mut ended_drag = false;
             if st.drag_button == bit {
                 st.drag_button = 0;
                 DRAG_PT_X.store(pt.x, Ordering::Relaxed);
@@ -717,35 +1310,80 @@ fn handle_mouse(st: &mut MouseState, msg: u32, ms: &MSLLHOOKSTRUCT) -> bool {
                 set_fast_flag(FLAG_DRAG, false);
                 *DRAG_ACTIVE.lock() = None;
                 wake_drag_worker();
-                return true;
+                ended_drag = true;
             }
-            if let Some(t) = st.button_gesture {
-                let trig = MOUSE_CFG.lock().gesture_trigger;
-                let matches = (trig == Trigger::RButton && msg == WM_RBUTTONUP) || (trig == Trigger::MButton && msg == WM_MBUTTONUP);
-                if matches {
-                    st.button_gesture = None;
-                    set_fast_flag(FLAG_BTN_GESTURE, false);
-                    if !finish_gesture(t) {
-                        if msg == WM_RBUTTONUP {
-                            input::right_click();
-                        } else {
-                            return false;
+
+            if let Some(active) = st.active_btn.as_ref() {
+                if active.rule.button_bit == bit {
+                    let active = st.active_btn.take().unwrap();
+                    set_fast_flag(FLAG_BTN_RULE, false);
+                    ACTIVE_BTN_KB_CHORDS.lock().clear();
+                    MOUSE_BTN_RULE_ACTIVE.store(false, Ordering::Relaxed);
+                    MOUSE_BTN_HOLD_LAYER.store(false, Ordering::Relaxed);
+                    let kb_chorded = MOUSE_BTN_CHORDED.swap(false, Ordering::Relaxed);
+                    if let Some(li) = active.rule.hold_layer {
+                        post_kb(WM_APP_LAYER_POP, li);
+                    }
+
+                    let elapsed_ms = active.down_at.elapsed().as_millis();
+                    let mut fired_gesture = false;
+                    if active.phase == BtnPhase::WindowDragging || ended_drag {
+                        // already ended drag above
+                    } else if active.phase == BtnPhase::Panning || active.phase == BtnPhase::Chorded || kb_chorded {
+                        // consumed by pan or simultaneous chord
+                    } else {
+                        if let MouseMoveMode::Gesture { threshold_px, bindings } = &active.rule.on_move {
+                            fired_gesture = fire_gesture_bindings(active.start, active.last, *threshold_px, bindings);
                         }
+                        if !fired_gesture {
+                            let allow_tap = if active.rule.is_standalone_gesture {
+                                true
+                            } else {
+                                elapsed_ms <= active.rule.tap_ms as u128
+                            };
+                            if allow_tap {
+                                match &active.rule.on_tap {
+                                    Some(out) => run_rule_output(out),
+                                    None => input::mouse_click(&active.rule.button_name),
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some(rel) = &active.rule.on_release {
+                        run_rule_output(rel);
                     }
                     return true;
                 }
             }
-            false
+            ended_drag
         }
         WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
-            let Some(s) = rawinput::current_scroll() else { return false };
             let horiz = msg == WM_MOUSEHWHEEL;
+            let delta = (ms.mouseData >> 16) as u16 as i16;
+            // 1. Check active mouse-button + wheel chord first!
+            if let Some(active) = st.active_btn.as_mut() {
+                let kind = match (horiz, delta >= 0) {
+                    (false, true) => MouseChordWith::WheelUp,
+                    (false, false) => MouseChordWith::WheelDown,
+                    (true, true) => MouseChordWith::WheelRight,
+                    (true, false) => MouseChordWith::WheelLeft,
+                };
+                if let Some((_, out)) = active.rule.mouse_chords.iter().find(|(w, _)| *w == kind) {
+                    let out = out.clone();
+                    active.phase = BtnPhase::Chorded;
+                    run_rule_output(&out);
+                    return true;
+                }
+            }
+
+            // 2. Per-device scroll speed / natural scroll
+            let Some(s) = rawinput::current_scroll() else { return false };
             let rev = if horiz { s.reverse_horizontal } else { s.reverse };
             if !rev && (s.speed - 1.0).abs() < 1e-3 {
                 return false;
             }
-            let delta = (ms.mouseData >> 16) as u16 as i16 as f64;
-            let v = delta * s.speed * if rev { -1.0 } else { 1.0 };
+            let v = (delta as f64) * s.speed * if rev { -1.0 } else { 1.0 };
             let acc = if horiz { &mut st.hwheel_acc } else { &mut st.wheel_acc };
             *acc += v;
             let out = acc.trunc();
@@ -759,7 +1397,7 @@ fn handle_mouse(st: &mut MouseState, msg: u32, ms: &MSLLHOOKSTRUCT) -> bool {
     }
 }
 
-fn start_drag(st: &mut MouseState, msg: u32, pt: POINT) -> bool {
+fn start_drag_kind(st: &mut MouseState, btn_bit: u32, pt: POINT, is_resize: bool) -> bool {
     unsafe {
         let h = win::root(WindowFromPoint(pt));
         if h.0.is_null() || win::is_own_window(h) {
@@ -769,7 +1407,6 @@ fn start_drag(st: &mut MouseState, msg: u32, pt: POINT) -> bool {
         if matches!(class.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
             return false;
         }
-        let is_resize = msg == WM_RBUTTONDOWN;
         if is_resize {
             let style = GetWindowLongPtrW(h, GWL_STYLE) as u32;
             if style & WS_THICKFRAME.0 == 0 {
@@ -812,7 +1449,7 @@ fn start_drag(st: &mut MouseState, msg: u32, pt: POINT) -> bool {
             resize,
             restore_maximized,
         });
-        st.drag_button = button_bit(msg);
+        st.drag_button = btn_bit;
         DRAG_PT_X.store(pt.x, Ordering::Relaxed);
         DRAG_PT_Y.store(pt.y, Ordering::Relaxed);
         set_fast_flag(FLAG_DRAG, true);

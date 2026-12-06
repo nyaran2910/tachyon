@@ -14,14 +14,81 @@ const TOOL_META: Record<string, { title: string; placeholder: string; icon: stri
   snippets: { title: "Snippets", placeholder: "Search snippets…", icon: "lucide:text-cursor-input", detail: true },
 };
 
+function keyLetter(e: React.KeyboardEvent): string {
+  if (e.key.length === 1 && /^[a-zA-Z0-9]$/.test(e.key)) return e.key.toUpperCase();
+  if (e.code?.startsWith("Key") && e.code.length === 4) return e.code[3].toUpperCase();
+  if (e.code?.startsWith("Digit") && e.code.length === 6) return e.code[5];
+  return e.key === "Enter" ? "Enter" : e.key;
+}
+
 function shortcutOf(e: React.KeyboardEvent): string {
   const parts: string[] = [];
   if (e.ctrlKey) parts.push("Ctrl");
   if (e.shiftKey) parts.push("Shift");
   if (e.altKey) parts.push("Alt");
-  const k = e.key === "Enter" ? "Enter" : e.key.length === 1 ? e.key.toUpperCase() : e.key;
-  parts.push(k);
+  parts.push(keyLetter(e));
   return parts.join("+");
+}
+
+function applyEmacsEdit(
+  el: HTMLInputElement | null,
+  value: string,
+  setValue: (v: string) => void,
+  key: string,
+): boolean {
+  if (!el) return false;
+  el.focus();
+  const s = el.selectionStart ?? value.length;
+  const e = el.selectionEnd ?? value.length;
+  const move = (pos: number) => requestAnimationFrame(() => el.setSelectionRange(pos, pos));
+  switch (key) {
+    case "H": {
+      if (s !== e) {
+        setValue(value.slice(0, s) + value.slice(e));
+        move(s);
+      } else if (s > 0) {
+        setValue(value.slice(0, s - 1) + value.slice(s));
+        move(s - 1);
+      }
+      return true;
+    }
+    case "D": {
+      if (s !== e) {
+        setValue(value.slice(0, s) + value.slice(e));
+        move(s);
+      } else if (s < value.length) {
+        setValue(value.slice(0, s) + value.slice(s + 1));
+        move(s);
+      }
+      return true;
+    }
+    case "B": {
+      move(s !== e ? s : Math.max(0, s - 1));
+      return true;
+    }
+    case "F": {
+      move(s !== e ? e : Math.min(value.length, e + 1));
+      return true;
+    }
+    case "E": {
+      move(value.length);
+      return true;
+    }
+    case "U": {
+      setValue(value.slice(e));
+      move(0);
+      return true;
+    }
+    case "W": {
+      const left = value.slice(0, s);
+      const trimmed = left.replace(/\S+\s*$/, "");
+      setValue(trimmed + value.slice(e));
+      move(trimmed.length);
+      return true;
+    }
+    default:
+      return false;
+  }
 }
 
 const TONE: Record<string, string> = {
@@ -133,12 +200,13 @@ export function ListTool({ tool }: { tool: string }) {
 
   const current = items[sel];
   const onKey = (e: React.KeyboardEvent) => {
+    const kl = keyLetter(e);
     if (panel) {
       const acts = current?.actions ?? [];
-      if (e.key === "ArrowDown") setPanelSel((s) => (s + 1) % Math.max(1, acts.length));
-      else if (e.key === "ArrowUp") setPanelSel((s) => (s - 1 + acts.length) % Math.max(1, acts.length));
+      if (e.key === "ArrowDown" || (e.ctrlKey && !e.altKey && kl === "N")) setPanelSel((s) => (s + 1) % Math.max(1, acts.length));
+      else if (e.key === "ArrowUp" || (e.ctrlKey && !e.altKey && kl === "P")) setPanelSel((s) => (s - 1 + acts.length) % Math.max(1, acts.length));
       else if (e.key === "Enter") exec(current, acts[panelSel]);
-      else if (e.key === "Escape" || (e.ctrlKey && e.key.toLowerCase() === "k")) setPanel(false);
+      else if (e.key === "Escape" || ((e.ctrlKey || e.altKey) && kl === "K")) setPanel(false);
       else return;
       e.preventDefault();
       e.stopPropagation();
@@ -152,18 +220,29 @@ export function ListTool({ tool }: { tool: string }) {
       setSel((s) => Math.min(items.length - 1, s + 8));
     } else if (e.key === "PageUp") {
       setSel((s) => Math.max(0, s - 8));
-    } else if ((e.ctrlKey || e.altKey) && e.key.toLowerCase() === "k") {
+    } else if ((e.ctrlKey || e.altKey) && kl === "K") {
       setPanelSel(0);
       setPanel(true);
     } else {
       const sc = shortcutOf(e);
       if (sc === "Ctrl+C" && (inputRef.current?.selectionEnd ?? 0) > (inputRef.current?.selectionStart ?? 0)) return;
       const a = current?.actions.find((x) => x.shortcut === sc);
-      if (!a) {
+      if (a) {
+        exec(current, a);
+      } else if (e.ctrlKey && !e.altKey && !e.shiftKey) {
+        if (kl === "N") {
+          setSel((s) => (items.length ? (s + 1) % items.length : 0));
+        } else if (kl === "P") {
+          setSel((s) => (items.length ? (s - 1 + items.length) % items.length : 0));
+        } else if (applyEmacsEdit(inputRef.current, query, setQuery, kl)) {
+          // handled (Ctrl+H, Ctrl+B, Ctrl+F, Ctrl+E, Ctrl+D, Ctrl+U, Ctrl+W)
+        } else {
+          return;
+        }
+      } else {
         if (sc === "Enter" && !current) e.preventDefault();
         return;
       }
-      exec(current, a);
     }
     e.preventDefault();
   };

@@ -89,8 +89,16 @@ pub fn save_snippets(file: SnippetsFile) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub async fn list_mice() -> Vec<rawinput::MouseDevice> {
-    tauri::async_runtime::spawn_blocking(rawinput::list_devices)
+pub async fn list_mice(include_all: Option<bool>) -> Vec<rawinput::MouseDevice> {
+    let all = include_all.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || rawinput::list_devices(all))
+        .await
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+pub async fn list_monitors() -> Vec<wm::MonitorDetail> {
+    tauri::async_runtime::spawn_blocking(wm::list_monitors_detail)
         .await
         .unwrap_or_default()
 }

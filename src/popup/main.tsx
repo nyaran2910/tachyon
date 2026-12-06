@@ -20,17 +20,29 @@ function PopupApp() {
       setOpenId((x) => x + 1);
     });
     const un2 = on("config-changed", loadTheme);
-    const esc = (e: KeyboardEvent) => {
+    const onWinKey = (e: KeyboardEvent) => {
       if (e.key === "Escape" && !e.defaultPrevented) {
         e.preventDefault();
         api.popupHide(true);
+        return;
+      }
+      // Prevent Edge WebView2 built-in browser accelerators (History, Print, Find, Reload, Open, etc.)
+      if (e.key === "F3" || e.key === "F5" || (e.altKey && (e.key === "ArrowLeft" || e.key === "ArrowRight"))) {
+        e.preventDefault();
+        return;
+      }
+      if (e.ctrlKey && !e.altKey) {
+        const k = e.key.toLowerCase();
+        if (["h", "b", "f", "g", "j", "l", "n", "o", "p", "r", "s", "t", "u", "w", "k", "d", "e"].includes(k)) {
+          e.preventDefault();
+        }
       }
     };
-    window.addEventListener("keydown", esc);
+    window.addEventListener("keydown", onWinKey);
     return () => {
       un1();
       un2();
-      window.removeEventListener("keydown", esc);
+      window.removeEventListener("keydown", onWinKey);
     };
   }, []);
 

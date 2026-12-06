@@ -38,6 +38,18 @@ fn t() -> bool {
 fn one_f() -> f64 {
     1.0
 }
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+fn default_gesture_threshold() -> u32 {
+    60
+}
+fn default_tap_ms() -> u32 {
+    250
+}
+fn default_drag_threshold() -> u32 {
+    8
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -145,17 +157,24 @@ impl Default for General {
 #[serde(rename_all = "camelCase", default)]
 pub struct Keyboard {
     pub enabled: bool,
-    /// Keyboard drawn in the settings UI: auto | keychron-b1-pro-ansi | keychron-b1-pro-jis | ansi-104 | jis-109
+    /// Legacy field kept for backward compatibility.
     pub layout: String,
     pub timing: Timing,
     /// Built-in presets by id (macCommand, macEmacs, macOption, macIme).
     pub presets: BTreeMap<String, PresetConfig>,
-    /// Single-key remaps: `{ "from": "CapsLock", "to": "Ctrl" }` or tap/hold.
+    /// Karabiner-Elements / AHK style individual rule records (supports arbitrary keys as modifiers, layers, tap/hold, after-key-up, chords).
+    #[serde(default)]
+    pub rules: Vec<KeyRule>,
+    /// Unlimited keyboard-triggered mouse gesture sets (hold any key/modifier/layer + move mouse).
+    #[serde(default)]
+    pub gestures: Vec<GestureSet>,
+    /// Legacy single-key remaps (still supported).
     pub remaps: Vec<Remap>,
-    /// Keys pressed together within `timing.chordMs`.
+    /// Legacy simultaneous chords (still supported).
     pub chords: Vec<Chord>,
+    /// Legacy layer definitions (still supported).
     pub layers: BTreeMap<String, Layer>,
-    /// Key combos that send other keys (`send`) or run an `action`. Checked before presets.
+    /// Legacy hotkeys (still supported).
     pub hotkeys: Vec<Hotkey>,
 }
 
@@ -166,10 +185,122 @@ impl Default for Keyboard {
             layout: "auto".into(),
             timing: Timing::default(),
             presets: BTreeMap::new(),
+            rules: vec![],
+            gestures: vec![],
             remaps: vec![],
             chords: vec![],
             layers: BTreeMap::new(),
             hotkeys: vec![],
+        }
+    }
+}
+
+/// Karabiner-style individual keyboard rule record.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", default)]
+pub struct KeyRule {
+    pub id: String,
+    #[serde(default = "t")]
+    pub enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Layer this rule belongs to (None or empty = Base layer).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub layer: Option<String>,
+    /// Trigger key or combo: e.g. `F13`, `F13+V`, `Ctrl+Alt+Left`, `Space+H`.
+    pub from: String,
+    /// Optional 2nd key for simultaneous chord press (within `timing.chordMs`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub simultaneous: Option<String>,
+    /// Direct behavior on key down (remap, send keys, run action, or hold layer).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to: Option<RuleOutput>,
+    /// Behavior if tapped alone and released within `tapMs` (Karabiner `to_if_alone`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to_if_alone: Option<RuleOutput>,
+    /// Behavior if held down past `tapMs` or combined with another key (Karabiner `to_if_held_down`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to_if_held_down: Option<RuleOutput>,
+    /// Behavior executed when the key is released (Karabiner `to_after_key_up`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to_after_key_up: Option<RuleOutput>,
+    /// Optional per-rule tap/hold threshold in ms (overrides `keyboard.timing.tapHoldMs`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tap_ms: Option<u32>,
+    /// Foreground window condition.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub when: Option<When>,
+}
+
+impl Default for KeyRule {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            enabled: true,
+            name: None,
+            layer: None,
+            from: String::new(),
+            simultaneous: None,
+            to: None,
+            to_if_alone: None,
+            to_if_held_down: None,
+            to_after_key_up: None,
+            tap_ms: None,
+            when: None,
+        }
+    }
+}
+
+/// Output produced by a keyboard rule or mouse button rule.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum RuleOutput {
+    /// Remap to a key or modifier (`LCtrl`, `Escape`, `Hyper`, `IMEOff`, etc.).
+    Key { key: String },
+    /// Send a key combo or comma-separated sequence (`Ctrl+C`, `Shift+End, Delete`).
+    Send { keys: String },
+    /// Run any Tachyon action.
+    Action { action: ActionSpec },
+    /// Activate a named layer (while held, or toggle when `toggle: true` / tapped).
+    Layer {
+        layer: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        toggle: bool,
+    },
+    /// Swallow / do nothing.
+    None,
+}
+
+/// A mouse gesture set triggered by holding a key, modifier, layer, or mouse button.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", default)]
+pub struct GestureSet {
+    pub id: String,
+    #[serde(default = "t")]
+    pub enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Trigger: key/modifier/layer (in Keyboard: e.g. `F13`, `Alt`, `Shift`, `layer:nav`)
+    /// or mouse button (in Mouse: `RButton`, `MButton`, `XButton1`, `XButton2`).
+    pub trigger: String,
+    #[serde(default = "default_gesture_threshold")]
+    pub threshold_px: u32,
+    /// Direction -> action (Up, Down, Left, Right, UpLeft, UpRight, DownLeft, DownRight).
+    pub bindings: BTreeMap<String, ActionSpec>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub when: Option<When>,
+}
+
+impl Default for GestureSet {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            enabled: true,
+            name: None,
+            trigger: String::new(),
+            threshold_px: 60,
+            bindings: BTreeMap::new(),
+            when: None,
         }
     }
 }
@@ -282,6 +413,13 @@ pub struct Mouse {
     pub enabled: bool,
     /// Per-device profiles. The first matching profile wins; `{"match":{"default":true}}` matches everything.
     pub devices: Vec<DeviceProfile>,
+    /// X-Mouse Button Control + Karabiner multi-behavior mouse button rules.
+    #[serde(default)]
+    pub button_rules: Vec<MouseButtonRule>,
+    /// Unlimited standalone mouse-button-triggered gesture sets.
+    #[serde(default)]
+    pub gesture_sets: Vec<GestureSet>,
+    /// Legacy single gesture config (kept for backward compatibility).
     pub gestures: Gestures,
 }
 
@@ -290,7 +428,114 @@ impl Default for Mouse {
         Self {
             enabled: true,
             devices: vec![],
+            button_rules: vec![],
+            gesture_sets: vec![],
             gestures: Gestures::default(),
+        }
+    }
+}
+
+/// X-Mouse + Karabiner style multi-behavior rule for a physical mouse button.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", default)]
+pub struct MouseButtonRule {
+    pub id: String,
+    #[serde(default = "t")]
+    pub enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Physical mouse button: `RButton`, `MButton`, `XButton1`, `XButton2`.
+    pub button: String,
+    /// Optional keyboard modifier/key required while pressing (`Ctrl`, `Shift`, `Alt`, `Win`, `F13`...).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub modifier: Option<String>,
+    /// Max hold duration (ms) for quick tap when no movement/chord happens.
+    #[serde(default = "default_tap_ms")]
+    pub tap_ms: u32,
+    /// Cursor travel (px) before pan/window-drag engages.
+    #[serde(default = "default_drag_threshold")]
+    pub drag_threshold_px: u32,
+    /// Behavior when quickly tapped alone (`None` = pass through original mouse button click).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub on_tap: Option<RuleOutput>,
+    /// Behavior while holding the button and moving the mouse.
+    pub on_move: MouseMoveMode,
+    /// Optional keyboard layer activated while this mouse button is held down.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hold_layer: Option<String>,
+    /// Optional behavior run after the mouse button is released (e.g. toggle layer, send key, action).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub on_release: Option<RuleOutput>,
+    /// Simultaneous chords while this button is held (wheel, other mouse buttons, or keyboard keys).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chords: Vec<MouseChord>,
+    /// App / window condition.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub when: Option<When>,
+}
+
+impl Default for MouseButtonRule {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            enabled: true,
+            name: None,
+            button: "XButton1".into(),
+            modifier: None,
+            tap_ms: 250,
+            drag_threshold_px: 8,
+            on_tap: None,
+            on_move: MouseMoveMode::None,
+            hold_layer: None,
+            on_release: None,
+            chords: vec![],
+            when: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Default)]
+#[serde(tag = "mode", rename_all = "camelCase")]
+pub enum MouseMoveMode {
+    #[default]
+    None,
+    /// Drag-to-scroll (2D pan): converts cursor movement while held into smooth wheel events.
+    Pan {
+        #[serde(default = "one_f")]
+        speed: f64,
+        #[serde(default = "t")]
+        reverse: bool,
+        #[serde(default = "t")]
+        horizontal: bool,
+        #[serde(default = "t")]
+        lock_cursor: bool,
+    },
+    /// 8-direction mouse gesture.
+    Gesture {
+        #[serde(default = "default_gesture_threshold")]
+        threshold_px: u32,
+        #[serde(default)]
+        bindings: BTreeMap<String, ActionSpec>,
+    },
+    /// Drag window under cursor to move it.
+    WindowMove,
+    /// Drag window under cursor to resize it from the nearest corner.
+    WindowResize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", default)]
+pub struct MouseChord {
+    /// `WheelUp`, `WheelDown`, `WheelLeft`, `WheelRight`, `LButton`, `RButton`, `MButton`, `XButton1`, `XButton2`, or any keyboard key name.
+    pub with: String,
+    pub output: RuleOutput,
+}
+
+impl Default for MouseChord {
+    fn default() -> Self {
+        Self {
+            with: "WheelUp".into(),
+            output: RuleOutput::None,
         }
     }
 }
@@ -817,7 +1062,9 @@ mod tests {
     #[test]
     fn missing_sections_use_defaults() {
         let c = Config::from_json_str(r#"{"version":1}"#).unwrap();
-        assert_eq!(c.tools.apps.hotkey, "Alt+Space");
+        assert_eq!(c.general.emergency_stop, "Ctrl+Alt+Shift+Escape");
+        assert_eq!(c.tools.apps.hotkey, "");
+        assert_eq!(c.window_manager.zones.monitors.get("default").map(String::as_str), Some("auto"));
     }
 
     #[test]

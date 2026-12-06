@@ -33,7 +33,7 @@ fn shortcuts() -> HashMap<String, String> {
         for list in base.hotkeys.values() {
             for r in list {
                 if let Output::Action(a) = &r.out {
-                    m.entry(key_of(a)).or_insert_with(|| r.combo.to_string());
+                    m.entry(key_of(a)).or_insert_with(|| r.trigger.to_string());
                 }
             }
         }

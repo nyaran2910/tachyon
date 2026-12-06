@@ -5,9 +5,9 @@ use tachyon_core::engine::Stroke;
 use tachyon_core::keys::{self, Combo, m, vk};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
-    KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_MOVE,
-    MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, MapVirtualKeyW, SendInput,
-    VIRTUAL_KEY,
+    KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
+    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+    MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, MapVirtualKeyW, SendInput, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
@@ -235,4 +235,27 @@ pub fn right_click() {
         mouse_input(0, 0, 0, MOUSEEVENTF_RIGHTDOWN),
         mouse_input(0, 0, 0, MOUSEEVENTF_RIGHTUP),
     ]);
+}
+
+pub fn mouse_click(button: &str) {
+    match button.to_ascii_lowercase().as_str() {
+        "lbutton" | "left" => send(&[
+            mouse_input(0, 0, 0, MOUSEEVENTF_LEFTDOWN),
+            mouse_input(0, 0, 0, MOUSEEVENTF_LEFTUP),
+        ]),
+        "rbutton" | "right" => right_click(),
+        "mbutton" | "middle" => send(&[
+            mouse_input(0, 0, 0, MOUSEEVENTF_MIDDLEDOWN),
+            mouse_input(0, 0, 0, MOUSEEVENTF_MIDDLEUP),
+        ]),
+        "xbutton1" | "x1" | "back" => send(&[
+            mouse_input(0, 0, 1, MOUSEEVENTF_XDOWN),
+            mouse_input(0, 0, 1, MOUSEEVENTF_XUP),
+        ]),
+        "xbutton2" | "x2" | "forward" => send(&[
+            mouse_input(0, 0, 2, MOUSEEVENTF_XDOWN),
+            mouse_input(0, 0, 2, MOUSEEVENTF_XUP),
+        ]),
+        _ => {}
+    }
 }

@@ -10,85 +10,51 @@
   },
   "keyboard": {
     "enabled": true,
-    "layout": "keychron-b1-pro",
+    "layout": "auto",
     "timing": { "tapHoldMs": 200, "chordMs": 50 },
     "presets": {
       "macCommand": {
-        "enabled": true,
+        "enabled": false,
         "excludeProcesses": ["mstsc.exe", "vmconnect.exe"],
         "disabled": []
       },
       "macEmacs": {
-        "enabled": true,
+        "enabled": false,
         "excludeProcesses": [
           "WindowsTerminal.exe", "OpenConsole.exe", "conhost.exe", "cmd.exe", "powershell.exe", "pwsh.exe",
           "wezterm-gui.exe", "alacritty.exe", "mintty.exe", "ghostty.exe", "Tabby.exe", "Hyper.exe",
-          "emacs.exe", "runemacs.exe", "gvim.exe", "nvim-qt.exe", "mstsc.exe", "vmconnect.exe"
+          "emacs.exe", "runemacs.exe", "gvim.exe", "nvim-qt.exe", "mstsc.exe", "vmconnect.exe", "tachyon.exe"
         ],
         "disabled": []
       },
       "macOption": {
-        "enabled": true,
+        "enabled": false,
         "excludeProcesses": ["mstsc.exe", "vmconnect.exe"],
         "disabled": []
       },
       "macIme": {
-        "enabled": true,
+        "enabled": false,
         "excludeProcesses": ["mstsc.exe", "vmconnect.exe"],
         "disabled": []
       }
     },
+    "rules": [],
+    "gestures": [],
     "remaps": [],
     "chords": [],
     "layers": {},
-    "hotkeys": [
-      { "keys": "Ctrl+Alt+Left", "action": { "type": "window.snap", "layout": "leftHalf", "cycle": true } },
-      { "keys": "Ctrl+Alt+Right", "action": { "type": "window.snap", "layout": "rightHalf", "cycle": true } },
-      { "keys": "Ctrl+Alt+Up", "action": { "type": "window.snap", "layout": "topHalf" } },
-      { "keys": "Ctrl+Alt+Down", "action": { "type": "window.snap", "layout": "bottomHalf" } },
-      { "keys": "Ctrl+Alt+U", "action": { "type": "window.snap", "layout": "topLeft" } },
-      { "keys": "Ctrl+Alt+I", "action": { "type": "window.snap", "layout": "topRight" } },
-      { "keys": "Ctrl+Alt+J", "action": { "type": "window.snap", "layout": "bottomLeft" } },
-      { "keys": "Ctrl+Alt+K", "action": { "type": "window.snap", "layout": "bottomRight" } },
-      { "keys": "Ctrl+Alt+D", "action": { "type": "window.snap", "layout": "leftThird" } },
-      { "keys": "Ctrl+Alt+F", "action": { "type": "window.snap", "layout": "centerThird" } },
-      { "keys": "Ctrl+Alt+G", "action": { "type": "window.snap", "layout": "rightThird" } },
-      { "keys": "Ctrl+Alt+E", "action": { "type": "window.snap", "layout": "leftTwoThirds" } },
-      { "keys": "Ctrl+Alt+R", "action": { "type": "window.snap", "layout": "rightTwoThirds" } },
-      { "keys": "Ctrl+Alt+Shift+U", "action": { "type": "window.snap", "layout": "topLeftSixth" } },
-      { "keys": "Ctrl+Alt+Shift+I", "action": { "type": "window.snap", "layout": "topCenterSixth" } },
-      { "keys": "Ctrl+Alt+Shift+O", "action": { "type": "window.snap", "layout": "topRightSixth" } },
-      { "keys": "Ctrl+Alt+Shift+J", "action": { "type": "window.snap", "layout": "bottomLeftSixth" } },
-      { "keys": "Ctrl+Alt+Shift+K", "action": { "type": "window.snap", "layout": "bottomCenterSixth" } },
-      { "keys": "Ctrl+Alt+Shift+L", "action": { "type": "window.snap", "layout": "bottomRightSixth" } },
-      { "keys": "Ctrl+Alt+Enter", "action": "window.toggleMaximize" },
-      { "keys": "Ctrl+Alt+Shift+Enter", "action": "window.almostMaximize" },
-      { "keys": "Ctrl+Alt+C", "action": "window.center" },
-      { "keys": "Ctrl+Alt+Backspace", "action": "window.restore" },
-      { "keys": "Ctrl+Alt+Win+Right", "action": "window.nextMonitor" },
-      { "keys": "Ctrl+Alt+Win+Left", "action": "window.prevMonitor" },
-      { "keys": "Ctrl+Alt+H", "action": "window.hide" },
-      { "keys": "Ctrl+Alt+Shift+H", "action": "window.unhideAll" },
-      { "keys": "Ctrl+Alt+P", "action": "window.toggleTopmost" }
-    ]
+    "hotkeys": []
   },
   "mouse": {
     "enabled": true,
     "devices": [],
+    "buttonRules": [],
+    "gestureSets": [],
     "gestures": {
       "enabled": false,
       "trigger": "RButton",
       "thresholdPx": 80,
-      "bindings": {
-        "Up": "window.toggleMaximize",
-        "Down": "window.minimize",
-        "Left": { "type": "keys.send", "keys": "Alt+Left" },
-        "Right": { "type": "keys.send", "keys": "Alt+Right" },
-        "UpLeft": { "type": "window.snap", "layout": "leftHalf" },
-        "UpRight": { "type": "window.snap", "layout": "rightHalf" },
-        "DownLeft": "desktop.prev",
-        "DownRight": "desktop.next"
-      }
+      "bindings": {}
     }
   },
   "windowManager": {
@@ -100,8 +66,10 @@
       "activationKey": "Shift",
       "spanKey": "Ctrl",
       "layouts": {
-        "columns3": { "type": "columns", "ratios": [1, 1, 1] },
         "halves": { "type": "columns", "ratios": [1, 1] },
+        "columns3": { "type": "columns", "ratios": [1, 1, 1] },
+        "rows2": { "type": "rows", "ratios": [1, 1] },
+        "rows3": { "type": "rows", "ratios": [1, 1, 1] },
         "grid": { "type": "grid", "cols": 2, "rows": 2 },
         "focus": {
           "type": "custom",
@@ -112,20 +80,20 @@
           ]
         }
       },
-      "monitors": { "default": "columns3" }
+      "monitors": { "default": "auto" }
     },
-    "dragAnywhere": { "enabled": true, "modifier": "Win", "resizeWithRightButton": true }
+    "dragAnywhere": { "enabled": false, "modifier": "Win", "resizeWithRightButton": true }
   },
   "virtualDesktops": {
-    "enabled": true,
+    "enabled": false,
     "count": 6,
     "names": [],
     "hotkeys": {
-      "switch": "Ctrl+{n}",
-      "moveWindow": "Ctrl+Shift+{n}",
-      "moveAndFollow": "Ctrl+Alt+{n}",
-      "next": "Ctrl+Right",
-      "prev": "Ctrl+Left"
+      "switch": "",
+      "moveWindow": "",
+      "moveAndFollow": "",
+      "next": "",
+      "prev": ""
     },
     "excludeProcesses": [
       "brave.exe", "chrome.exe", "msedge.exe", "firefox.exe", "vivaldi.exe", "opera.exe", "arc.exe",
@@ -137,11 +105,11 @@
   },
   "tools": {
     "common": { "maxResults": 60, "width": 760, "height": 480 },
-    "apps": { "hotkey": "Alt+Space", "exclude": ["*uninstall*", "*アンインストール*"] },
-    "commands": { "hotkey": "Ctrl+Alt+Space" },
-    "windows": { "hotkey": "Alt+Backquote", "currentDesktopOnly": false },
+    "apps": { "hotkey": "", "exclude": ["*uninstall*", "*アンインストール*"] },
+    "commands": { "hotkey": "" },
+    "windows": { "hotkey": "", "currentDesktopOnly": false },
     "processes": {
-      "hotkey": "Alt+Win+Escape",
+      "hotkey": "",
       "groupByName": true,
       "refreshMs": 1500,
       "protected": [
@@ -151,7 +119,7 @@
       ]
     },
     "folders": {
-      "hotkey": "Ctrl+Alt+O",
+      "hotkey": "",
       "roots": [
         { "path": "%USERPROFILE%", "maxDepth": 6, "enabled": true },
         { "path": "\\\\wsl.localhost\\Ubuntu\\home", "maxDepth": 5, "enabled": true }
@@ -163,26 +131,26 @@
       "reindexMinutes": 30
     },
     "browser": {
-      "hotkey": "Ctrl+Alt+B",
+      "hotkey": "",
       "browser": "brave",
       "profile": "Default",
       "sources": ["bookmarks", "readingList"],
       "fallbackSearchUrl": "https://search.brave.com/search?q={query}"
     },
     "translate": {
-      "hotkey": "Ctrl+Alt+T",
+      "hotkey": "",
       "provider": "googleFree",
       "priorityLanguages": ["ja", "en"],
       "useSelectedText": true,
       "debounceMs": 350
     },
     "clipboard": {
-      "hotkey": "Alt+Shift+V",
+      "hotkey": "",
       "enabled": true,
       "maxItems": 500,
       "types": ["text", "image", "files"],
       "ignoreProcesses": ["KeePassXC.exe", "KeePass.exe", "1Password.exe", "Bitwarden.exe"]
     },
-    "snippets": { "hotkey": "Ctrl+Alt+S", "autoExpand": true }
+    "snippets": { "hotkey": "", "autoExpand": true }
   }
 }

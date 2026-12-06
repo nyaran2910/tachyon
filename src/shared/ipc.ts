@@ -64,7 +64,29 @@ export type AppState = {
   autostartRegistered: boolean;
 };
 
-export type MouseDevice = { path: string; product?: string; vid?: string; pid?: string; active: boolean };
+export type MouseDevice = {
+  path: string;
+  product?: string;
+  vid?: string;
+  pid?: string;
+  active: boolean;
+  filtered?: boolean;
+  filterReason?: string;
+};
+export type MonitorDetail = {
+  name: string;
+  deviceName: string;
+  primary: boolean;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  workWidth: number;
+  workHeight: number;
+  dpi: number;
+  orientation: "portrait" | "ultrawide" | "landscape";
+  autoLayout: string;
+};
 export type CatalogEntry = { title: string; category: string; action: unknown };
 export type Snippet = { id?: string; name: string; keyword?: string; text: string; tags?: string[] };
 export type SnippetsFile = { $schema?: string; snippets: Snippet[] };
@@ -76,7 +98,8 @@ export const api = {
   saveConfigText: (text: string) => invoke<void>("save_config_text", { text }),
   getSnippets: () => invoke<SnippetsFile>("get_snippets"),
   saveSnippets: (file: SnippetsFile) => invoke<void>("save_snippets", { file }),
-  listMice: () => invoke<MouseDevice[]>("list_mice"),
+  listMice: (includeAll?: boolean) => invoke<MouseDevice[]>("list_mice", { includeAll: !!includeAll }),
+  listMonitors: () => invoke<MonitorDetail[]>("list_monitors"),
   setKeyTester: (on: boolean) => invoke<void>("set_key_tester", { on }),
   setKeyCapture: (on: boolean) => invoke<void>("set_key_capture", { on }),
   openPath: (kind: string) => invoke<void>("open_path", { kind }),

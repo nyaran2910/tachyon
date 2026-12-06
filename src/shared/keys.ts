@@ -47,27 +47,31 @@ const MOD_ALIASES: Record<string, Mod> = {
   hyper: "Hyper",
 };
 
-export type Combo = { mods: Mod[]; key: string };
+export type Combo = { mods: Mod[]; extraMods?: string[]; key: string };
 
-/** Parse "Ctrl+Alt+Left". Returns null when invalid. */
+/** Parse "Ctrl+Alt+Left" or arbitrary-key triggers like "F13+V" / "Ctrl+F13+V". Returns null when invalid. */
 export function parseCombo(s: string): Combo | null {
   const parts = s.split("+").map((p) => p.trim());
   if (!parts.length || parts.some((p) => !p)) return null;
   const mods = new Set<Mod>();
+  const extraMods: string[] = [];
   let key = "";
   parts.forEach((p, i) => {
     const last = i === parts.length - 1;
     const m = MOD_ALIASES[p.toLowerCase()];
     if (m && (!last || parts.length > 1)) mods.add(m);
     else if (m && last) key = canonicalKey(p) ?? p;
-    else if (last) key = canonicalKey(p) ?? "";
+    else if (!last) {
+      const ck = canonicalKey(p) ?? p;
+      if (!extraMods.includes(ck)) extraMods.push(ck);
+    } else key = canonicalKey(p) ?? p;
   });
-  if (!key && mods.size === 0) return null;
-  return { mods: MOD_ORDER.filter((m) => mods.has(m)), key };
+  if (!key && mods.size === 0 && extraMods.length === 0) return null;
+  return { mods: MOD_ORDER.filter((m) => mods.has(m)), extraMods, key };
 }
 
 export function formatCombo(c: Combo): string {
-  return [...MOD_ORDER.filter((m) => c.mods.includes(m)), ...(c.key ? [c.key] : [])].join("+");
+  return [...MOD_ORDER.filter((m) => c.mods.includes(m)), ...(c.extraMods ?? []), ...(c.key ? [c.key] : [])].join("+");
 }
 
 /** Canonical form for comparing two combo strings. */
@@ -89,9 +93,10 @@ export function keyLabel(name: string): string {
 }
 
 export function comboLabel(s: string): string {
+  if (s.startsWith("layer:")) return `Layer: ${s.slice(6)}`;
   const c = parseCombo(s);
   if (!c) return s;
-  return [...c.mods, ...(c.key ? [keyLabel(c.key)] : [])].join("+");
+  return [...c.mods, ...(c.extraMods ?? []).map(keyLabel), ...(c.key ? [keyLabel(c.key)] : [])].join("+");
 }
 
 /** Generic modifier of a side-specific key name. */

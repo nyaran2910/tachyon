@@ -197,6 +197,7 @@ pub fn run() {
             ipc::get_snippets,
             ipc::save_snippets,
             ipc::list_mice,
+            ipc::list_monitors,
             ipc::set_key_tester,
             ipc::set_key_capture,
             ipc::open_path,

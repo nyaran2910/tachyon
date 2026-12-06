@@ -79,27 +79,76 @@ pub fn begin(h: HWND) {
     }
 }
 
+/// Automatically pick the best zone layout name for a monitor based on its orientation & size.
+pub fn auto_layout_name(mon: &Monitor) -> String {
+    let cfg = APP.config.load();
+    let layouts = &cfg.window_manager.zones.layouts;
+    let pick = |candidates: &[&str]| -> String {
+        for &c in candidates {
+            if layouts.contains_key(c) {
+                return c.to_string();
+            }
+        }
+        candidates[0].to_string()
+    };
+    if mon.work.h > mon.work.w {
+        // Portrait display (e.g. 2160x3840)
+        if mon.work.h >= 2800 {
+            pick(&["rows3", "rows2"])
+        } else {
+            pick(&["rows2", "rows3"])
+        }
+    } else if (mon.work.w as f64) / (mon.work.h.max(1) as f64) >= 2.0 {
+        // Ultrawide display
+        pick(&["columns3", "focus", "halves"])
+    } else if mon.work.w >= 3000 {
+        // 4K+ landscape display
+        pick(&["columns3", "halves", "grid"])
+    } else {
+        // Standard 1080p / 1440p landscape display
+        pick(&["halves", "columns3"])
+    }
+}
+
+fn builtin_fallback(name: &str, mon: &Monitor) -> tachyon_core::config::ZoneLayout {
+    use tachyon_core::config::ZoneLayout;
+    match name {
+        "rows2" => ZoneLayout::Rows { ratios: vec![1.0, 1.0] },
+        "rows3" => ZoneLayout::Rows {
+            ratios: vec![1.0, 1.0, 1.0],
+        },
+        "halves" => ZoneLayout::Columns { ratios: vec![1.0, 1.0] },
+        "columns3" => ZoneLayout::Columns {
+            ratios: vec![1.0, 1.0, 1.0],
+        },
+        "grid" => ZoneLayout::Grid { cols: 2, rows: 2 },
+        _ if mon.work.h > mon.work.w => ZoneLayout::Rows { ratios: vec![1.0, 1.0] },
+        _ => ZoneLayout::Columns {
+            ratios: vec![1.0, 1.0, 1.0],
+        },
+    }
+}
+
 fn zones_for(mon: &Monitor, name: &str) -> Vec<Rect> {
     let cfg = APP.config.load();
     let z = &cfg.window_manager.zones;
     let short = name.trim_start_matches("\\\\.\\");
-    let layout_name = z
+    let raw_name = z
         .monitors
         .iter()
         .find(|(k, _)| k.as_str() != "default" && (k.as_str() == name || k.as_str() == short))
         .map(|(_, v)| v.clone())
         .or_else(|| z.monitors.get("default").cloned())
-        .unwrap_or_default();
+        .unwrap_or_else(|| "auto".to_string());
+    let layout_name = if raw_name.is_empty() || raw_name.eq_ignore_ascii_case("auto") {
+        auto_layout_name(mon)
+    } else {
+        raw_name
+    };
     let gap = cfg.window_manager.gap;
-    match z.layouts.get(&layout_name).or_else(|| z.layouts.values().next()) {
+    match z.layouts.get(&layout_name) {
         Some(l) => layout::zone_rects(l, mon.work, gap),
-        None => layout::zone_rects(
-            &tachyon_core::config::ZoneLayout::Columns {
-                ratios: vec![1.0, 1.0, 1.0],
-            },
-            mon.work,
-            gap,
-        ),
+        None => layout::zone_rects(&builtin_fallback(&layout_name, mon), mon.work, gap),
     }
 }
 

@@ -12,7 +12,7 @@ use crate::win;
 use arc_swap::ArcSwapOption;
 use parking_lot::Mutex;
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::Arc;
 use std::sync::LazyLock;
@@ -60,6 +60,7 @@ static CUSTOM: ArcSwapOption<PointerRt> = ArcSwapOption::const_empty();
 static SCROLL: ArcSwapOption<Scroll> = ArcSwapOption::const_empty();
 static CURRENT: AtomicIsize = AtomicIsize::new(-1);
 static NAMES: LazyLock<Mutex<HashMap<isize, String>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static REAL_CACHE: LazyLock<Mutex<HashMap<isize, bool>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 static ORIGINAL: Mutex<Option<(u32, [i32; 3])>> = Mutex::new(None);
 static APPLIED: Mutex<Option<String>> = Mutex::new(None);
 
@@ -181,6 +182,9 @@ pub fn on_input(lparam: LPARAM) {
             return;
         }
         let dev = ri.header.hDevice.0 as isize;
+        if dev != 0 && !is_real_mouse_handle(dev) {
+            return;
+        }
         if CURRENT.swap(dev, Ordering::Relaxed) != dev {
             switch_to(dev);
         }
@@ -328,10 +332,170 @@ pub struct MouseDevice {
     pub vid: Option<String>,
     pub pid: Option<String>,
     pub active: bool,
+    pub filtered: bool,
+    pub filter_reason: Option<String>,
 }
 
-pub fn list_devices() -> Vec<MouseDevice> {
+fn interface_prefix(path: &str) -> Option<String> {
+    let up = path.to_uppercase();
+    let v_pos = up.find("VID_")?;
+    let rest = &up[v_pos..];
+    let end = rest.find("&COL").or_else(|| rest.find('#')).unwrap_or(rest.len());
+    Some(rest[..end].to_string())
+}
+
+fn collect_sibling_device_sets() -> (HashSet<String>, HashSet<(String, String)>) {
+    let mut kb_ifaces = HashSet::new();
+    let mut gamepad_vp = HashSet::new();
+    unsafe {
+        let mut n = 0u32;
+        let cb = std::mem::size_of::<RAWINPUTDEVICELIST>() as u32;
+        GetRawInputDeviceList(None, &mut n, cb);
+        if n == 0 {
+            return (kb_ifaces, gamepad_vp);
+        }
+        let mut list = vec![RAWINPUTDEVICELIST::default(); n as usize];
+        let got = GetRawInputDeviceList(Some(list.as_mut_ptr()), &mut n, cb);
+        if got == u32::MAX {
+            return (kb_ifaces, gamepad_vp);
+        }
+        for d in list.iter().take(got as usize) {
+            let dev = d.hDevice.0 as isize;
+            let path = device_name(dev);
+            if path.is_empty() {
+                continue;
+            }
+            if d.dwType == RIM_TYPEKEYBOARD {
+                if let Some(pref) = interface_prefix(&path) {
+                    kb_ifaces.insert(pref);
+                }
+            } else if d.dwType == RIM_TYPEHID {
+                let mut info = RID_DEVICE_INFO::default();
+                info.cbSize = std::mem::size_of::<RID_DEVICE_INFO>() as u32;
+                let mut sz = info.cbSize;
+                let ok = GetRawInputDeviceInfoW(
+                    Some(d.hDevice),
+                    RIDI_DEVICEINFO,
+                    Some(&mut info as *mut _ as *mut c_void),
+                    &mut sz,
+                );
+                let is_gamepad_usage = ok != u32::MAX
+                    && info.Anonymous.hid.usUsagePage == 0x01
+                    && matches!(info.Anonymous.hid.usUsage, 0x04 | 0x05 | 0x08);
+                let is_xinput = path.to_uppercase().contains("&IG_");
+                if is_gamepad_usage || is_xinput {
+                    if let (Some(v), Some(p)) = (hex_after(&path, "VID_"), hex_after(&path, "PID_")) {
+                        gamepad_vp.insert((v, p));
+                    }
+                }
+            }
+        }
+    }
+    (kb_ifaces, gamepad_vp)
+}
+
+fn classify_mouse(
+    path: &str,
+    product: Option<&str>,
+    vid: Option<&str>,
+    pid: Option<&str>,
+    kb_ifaces: &HashSet<String>,
+    gamepad_vp: &HashSet<(String, String)>,
+) -> Option<&'static str> {
+    let up = path.to_uppercase();
+    if up.contains("RDP_MOU") || up.contains("ROOT#") || up.contains("TERMINAL") {
+        return Some("virtual/remote device");
+    }
+    let pname = product.unwrap_or("").to_lowercase();
+    let explicit_mouse = [
+        "mouse",
+        "trackball",
+        "trackpad",
+        "touchpad",
+        "pointing",
+        "mx master",
+        "mx vertical",
+        "mx ergo",
+        "mx anywhere",
+        "deathadder",
+        "viper",
+        "basilisk",
+        "superlight",
+        "g pro",
+        "g502",
+        "g305",
+        "aerox",
+        "kensington",
+        "elecom",
+        "protoarc",
+        "ploopy",
+    ]
+    .iter()
+    .any(|k| pname.contains(k));
+    if explicit_mouse {
+        return None;
+    }
+    let non_mouse_name = [
+        "controller",
+        "gamepad",
+        "joystick",
+        "xbox",
+        "playstation",
+        "dualsense",
+        "dualshock",
+        "8bitdo",
+        "keyboard",
+        "keychron",
+        "hhkb",
+        "realforce",
+        "wooting",
+        "nuphy",
+        "akko",
+        "ducky",
+        "filco",
+        "leopold",
+        "qmk",
+    ]
+    .iter()
+    .any(|k| pname.contains(k));
+    if non_mouse_name {
+        return Some("keyboard or game controller");
+    }
+    if let (Some(v), Some(p)) = (vid, pid) {
+        if gamepad_vp.contains(&(v.to_string(), p.to_string())) {
+            return Some("game controller HID interface");
+        }
+    }
+    if up.contains("&COL") {
+        if let Some(pref) = interface_prefix(path) {
+            if kb_ifaces.contains(&pref) {
+                return Some("keyboard virtual mouse collection");
+            }
+        }
+    }
+    None
+}
+
+fn is_real_mouse_handle(dev: isize) -> bool {
+    if let Some(&cached) = REAL_CACHE.lock().get(&dev) {
+        return cached;
+    }
+    let path = device_name(dev);
+    if path.is_empty() {
+        return true;
+    }
+    let (kb_ifaces, gamepad_vp) = collect_sibling_device_sets();
+    let prod = product_name(&path);
+    let vid = hex_after(&path, "VID_");
+    let pid = hex_after(&path, "PID_");
+    let real = classify_mouse(&path, prod.as_deref(), vid.as_deref(), pid.as_deref(), &kb_ifaces, &gamepad_vp).is_none();
+    REAL_CACHE.lock().insert(dev, real);
+    real
+}
+
+pub fn list_devices(include_all: bool) -> Vec<MouseDevice> {
     let mut out = vec![];
+    let (kb_ifaces, gamepad_vp) = collect_sibling_device_sets();
     unsafe {
         let mut n = 0u32;
         let cb = std::mem::size_of::<RAWINPUTDEVICELIST>() as u32;
@@ -348,14 +512,25 @@ pub fn list_devices() -> Vec<MouseDevice> {
             }
             let dev = d.hDevice.0 as isize;
             let path = device_name(dev);
-            if path.is_empty() || path.contains("RDP_MOU") {
+            if path.is_empty() || path.to_uppercase().contains("RDP_MOU") {
+                continue;
+            }
+            let product = product_name(&path);
+            let vid = hex_after(&path, "VID_");
+            let pid = hex_after(&path, "PID_");
+            let reason = classify_mouse(&path, product.as_deref(), vid.as_deref(), pid.as_deref(), &kb_ifaces, &gamepad_vp);
+            let filtered = reason.is_some();
+            REAL_CACHE.lock().insert(dev, !filtered);
+            if filtered && !include_all {
                 continue;
             }
             out.push(MouseDevice {
-                product: product_name(&path),
-                vid: hex_after(&path, "VID_"),
-                pid: hex_after(&path, "PID_"),
+                product,
+                vid,
+                pid,
                 active: dev == cur,
+                filtered,
+                filter_reason: reason.map(|s| s.to_string()),
                 path,
             });
         }

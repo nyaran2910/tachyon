@@ -469,6 +469,112 @@ pub fn parse_sequence(s: &str) -> Result<Vec<Combo>, String> {
     s.split(',').map(|p| p.trim()).filter(|p| !p.is_empty()).map(Combo::parse).collect()
 }
 
+/// A trigger expression that supports BOTH standard modifiers (`Ctrl`, `Alt`, `Shift`,
+/// `Win`, `Hyper`) AND arbitrary non-modifier keys held as custom modifiers
+/// (e.g. `F13+V`, `Ctrl+F13+V`, `Space+H`, `CapsLock+J`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Default)]
+pub struct KeyTrigger {
+    pub mods: u8,
+    /// Sorted, deduplicated list of arbitrary non-modifier VKs that must be held.
+    pub extra_mods: Vec<u16>,
+    /// Final key VK (0 if modifiers-only).
+    pub key: u16,
+}
+
+impl KeyTrigger {
+    pub fn from_combo(c: Combo) -> Self {
+        Self {
+            mods: c.mods,
+            extra_mods: vec![],
+            key: c.key,
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<KeyTrigger, String> {
+        let s = s.trim();
+        if s.is_empty() {
+            return Err("empty key trigger".into());
+        }
+        let parts: Vec<&str> = s.split('+').map(|p| p.trim()).collect();
+        if parts.iter().any(|p| p.is_empty()) {
+            return Err(format!("invalid key trigger `{s}` (use `Equal` for the = / + key)"));
+        }
+        let mut mods = 0u8;
+        let mut extra_mods: Vec<u16> = vec![];
+        let mut key = 0u16;
+        for (i, p) in parts.iter().enumerate() {
+            let last = i == parts.len() - 1;
+            let lower = p.to_ascii_lowercase();
+            let bit = match lower.as_str() {
+                "ctrl" | "control" | "lctrl" | "rctrl" | "^" => Some(m::CTRL),
+                "alt" | "lalt" | "ralt" | "option" | "opt" | "cmd" | "command" | "!" => Some(m::ALT),
+                "shift" | "lshift" | "rshift" => Some(m::SHIFT),
+                "win" | "lwin" | "rwin" | "super" | "meta" | "#" => Some(m::WIN),
+                "hyper" => Some(m::HYPER),
+                _ => None,
+            };
+            match bit {
+                Some(b) if !last => mods |= b,
+                Some(b) => {
+                    if parts.len() == 1 {
+                        if b == m::HYPER {
+                            mods |= b;
+                        } else {
+                            key = vk_from_name(p).ok_or_else(|| format!("unknown key `{p}`"))?;
+                        }
+                    } else {
+                        mods |= b;
+                    }
+                }
+                None => {
+                    let v = vk_from_name(p).ok_or_else(|| format!("unknown key `{p}` in `{s}`"))?;
+                    if !last {
+                        if !extra_mods.contains(&v) {
+                            extra_mods.push(v);
+                        }
+                    } else {
+                        key = v;
+                    }
+                }
+            }
+        }
+        extra_mods.sort_unstable();
+        Ok(KeyTrigger { mods, extra_mods, key })
+    }
+
+    pub fn is_single_key(&self) -> bool {
+        self.mods == 0 && self.extra_mods.is_empty() && self.key != 0
+    }
+}
+
+impl fmt::Display for KeyTrigger {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut parts = vec![];
+        if self.mods & m::HYPER != 0 {
+            parts.push("Hyper".to_string());
+        }
+        if self.mods & m::CTRL != 0 {
+            parts.push("Ctrl".into());
+        }
+        if self.mods & m::ALT != 0 {
+            parts.push("Alt".into());
+        }
+        if self.mods & m::SHIFT != 0 {
+            parts.push("Shift".into());
+        }
+        if self.mods & m::WIN != 0 {
+            parts.push("Win".into());
+        }
+        for &v in &self.extra_mods {
+            parts.push(name_of(v));
+        }
+        if self.key != 0 {
+            parts.push(name_of(self.key));
+        }
+        write!(f, "{}", parts.join("+"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -485,5 +591,17 @@ mod tests {
         assert!(Combo::parse("Foo+A").is_err());
         assert_eq!(Combo::parse("Alt+Shift+Z").unwrap().to_string(), "Alt+Shift+Z");
         assert_eq!(parse_sequence("Shift+End, Ctrl+X").unwrap().len(), 2);
+
+        let t = KeyTrigger::parse("F13+V").unwrap();
+        assert_eq!(t.mods, 0);
+        assert_eq!(t.extra_mods, vec![0x7C]);
+        assert_eq!(t.key, 0x56);
+        assert_eq!(t.to_string(), "F13+V");
+
+        let t2 = KeyTrigger::parse("Ctrl+F13+V").unwrap();
+        assert_eq!(t2.mods, m::CTRL);
+        assert_eq!(t2.extra_mods, vec![0x7C]);
+        assert_eq!(t2.key, 0x56);
+        assert_eq!(t2.to_string(), "Ctrl+F13+V");
     }
 }

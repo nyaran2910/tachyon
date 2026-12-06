@@ -73,15 +73,61 @@ export function TranslateTool({ initial }: { initial: string }) {
   };
 
   const onKey = (e: React.KeyboardEvent) => {
+    const kl = e.code?.startsWith("Key") && e.code.length === 4 ? e.code[3].toUpperCase() : e.key.toUpperCase();
     if (e.ctrlKey && e.key === "Enter") {
       e.preventDefault();
       paste();
-    } else if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "c") {
+    } else if (e.ctrlKey && e.shiftKey && kl === "C") {
       e.preventDefault();
       copy();
-    } else if (e.ctrlKey && e.key.toLowerCase() === "s") {
+    } else if (e.ctrlKey && !e.shiftKey && kl === "S") {
       e.preventDefault();
       swap();
+    } else if (e.ctrlKey && !e.altKey && !e.shiftKey && ta.current) {
+      const el = ta.current;
+      const s = el.selectionStart ?? text.length;
+      const end = el.selectionEnd ?? text.length;
+      const move = (pos: number) => requestAnimationFrame(() => el.setSelectionRange(pos, pos));
+      if (kl === "H") {
+        e.preventDefault();
+        if (s !== end) {
+          setText(text.slice(0, s) + text.slice(end));
+          move(s);
+        } else if (s > 0) {
+          setText(text.slice(0, s - 1) + text.slice(s));
+          move(s - 1);
+        }
+      } else if (kl === "D") {
+        e.preventDefault();
+        if (s !== end) {
+          setText(text.slice(0, s) + text.slice(end));
+          move(s);
+        } else if (s < text.length) {
+          setText(text.slice(0, s) + text.slice(s + 1));
+          move(s);
+        }
+      } else if (kl === "B") {
+        e.preventDefault();
+        move(s !== end ? s : Math.max(0, s - 1));
+      } else if (kl === "F") {
+        e.preventDefault();
+        move(s !== end ? end : Math.min(text.length, end + 1));
+      } else if (kl === "E") {
+        e.preventDefault();
+        const nl = text.indexOf("\n", end);
+        move(nl === -1 ? text.length : nl);
+      } else if (kl === "U") {
+        e.preventDefault();
+        const lineStart = text.lastIndexOf("\n", Math.max(0, s - 1)) + 1;
+        setText(text.slice(0, lineStart) + text.slice(end));
+        move(lineStart);
+      } else if (kl === "W") {
+        e.preventDefault();
+        const left = text.slice(0, s);
+        const trimmed = left.replace(/\S+\s*$/, "");
+        setText(trimmed + text.slice(end));
+        move(trimmed.length);
+      }
     }
   };
 

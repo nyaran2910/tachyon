@@ -8,6 +8,7 @@ use crate::paths;
 use crate::state::APP;
 use crate::win;
 use parking_lot::Mutex;
+use serde::Serialize;
 use std::ffi::c_void;
 use std::sync::atomic::Ordering;
 use tachyon_core::layout::{self, Frac, Rect};
@@ -17,6 +18,7 @@ use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW, MonitorFromPoint,
     MonitorFromWindow,
 };
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::BOOL;
 
@@ -77,6 +79,35 @@ pub struct Monitor {
     pub handle: isize,
     pub work: Rect,
     pub full: Rect,
+    pub primary: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MonitorDetail {
+    pub name: String,
+    pub device_name: String,
+    pub primary: bool,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub work_width: i32,
+    pub work_height: i32,
+    pub dpi: u32,
+    /// "portrait" | "ultrawide" | "landscape"
+    pub orientation: &'static str,
+    pub auto_layout: String,
+}
+
+pub fn orientation_of(w: i32, h: i32) -> &'static str {
+    if h > w {
+        "portrait"
+    } else if (w as f64) / (h.max(1) as f64) >= 2.0 {
+        "ultrawide"
+    } else {
+        "landscape"
+    }
 }
 
 pub fn monitor_info(hm: HMONITOR) -> Option<(Monitor, String)> {
@@ -91,6 +122,7 @@ pub fn monitor_info(hm: HMONITOR) -> Option<(Monitor, String)> {
                 handle: hm.0 as isize,
                 work: to_rect(mi.monitorInfo.rcWork),
                 full: to_rect(mi.monitorInfo.rcMonitor),
+                primary: mi.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
             },
             win::from_wide(&mi.szDevice),
         ))
@@ -111,21 +143,55 @@ pub fn monitor_at(x: i32, y: i32) -> Option<(Monitor, String)> {
 }
 
 pub fn monitors() -> Vec<Monitor> {
+    monitors_named().into_iter().map(|(m, _)| m).collect()
+}
+
+pub fn monitors_named() -> Vec<(Monitor, String)> {
     unsafe extern "system" fn cb(hm: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
         unsafe {
-            let v = &mut *(data.0 as *mut Vec<Monitor>);
-            if let Some((m, _)) = monitor_info(hm) {
+            let v = &mut *(data.0 as *mut Vec<(Monitor, String)>);
+            if let Some(m) = monitor_info(hm) {
                 v.push(m);
             }
         }
         BOOL(1)
     }
-    let mut v: Vec<Monitor> = vec![];
+    let mut v: Vec<(Monitor, String)> = vec![];
     unsafe {
         let _ = EnumDisplayMonitors(None, None, Some(cb), LPARAM(&mut v as *mut _ as isize));
     }
-    v.sort_by_key(|m| (m.full.x, m.full.y));
+    v.sort_by_key(|(m, _)| (!m.primary, m.full.x, m.full.y));
     v
+}
+
+pub fn list_monitors_detail() -> Vec<MonitorDetail> {
+    monitors_named()
+        .into_iter()
+        .map(|(m, dev)| {
+            let mut dx = 96u32;
+            let mut dy = 96u32;
+            unsafe {
+                let _ = GetDpiForMonitor(HMONITOR(m.handle as *mut _), MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+            }
+            let short = dev.trim_start_matches("\\\\.\\").to_string();
+            let orientation = orientation_of(m.work.w, m.work.h);
+            let auto_layout = crate::zones::auto_layout_name(&m);
+            MonitorDetail {
+                name: short,
+                device_name: dev,
+                primary: m.primary,
+                x: m.full.x,
+                y: m.full.y,
+                width: m.full.w,
+                height: m.full.h,
+                work_width: m.work.w,
+                work_height: m.work.h,
+                dpi: dx.max(96),
+                orientation,
+                auto_layout,
+            }
+        })
+        .collect()
 }
 
 fn is_maximized(h: HWND) -> bool {

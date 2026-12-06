@@ -174,20 +174,42 @@ export function Kbd({ combo }: { combo: string }) {
 
 /**
  * Records a shortcut from the *physical* keys (via the hook), so presets and
- * remaps never interfere. Esc cancels, Backspace clears.
+ * remaps never interfere. Supports single keys (`F13`), standard combos (`Ctrl+Shift+T`),
+ * AND arbitrary-key combos (`F13+V`, `Ctrl+F13+V`, `Space+H`).
+ * Esc alone cancels, Backspace alone clears.
  */
-export function KeyCapture({ value, onChange, allowModifierOnly, allowClear = true }: { value: string; onChange: (v: string) => void; allowModifierOnly?: boolean; allowClear?: boolean }) {
+export function KeyCapture({
+  value,
+  onChange,
+  allowModifierOnly,
+  singleKeyOnly,
+  allowClear = true,
+  placeholder,
+  compact,
+}: {
+  value: string;
+  onChange: (v: string) => void;
+  allowModifierOnly?: boolean;
+  singleKeyOnly?: boolean;
+  allowClear?: boolean;
+  placeholder?: string;
+  compact?: boolean;
+}) {
   const [rec, setRec] = useState(false);
-  const held = useRef(new Set<Mod>());
-  const seen = useRef(new Set<Mod>());
+  const heldMods = useRef(new Set<Mod>());
+  const seenMods = useRef(new Set<Mod>());
+  const heldKeys = useRef<string[]>([]);
+  const seenKeys = useRef<string[]>([]);
   const done = useRef(false);
   const cb = useRef(onChange);
   cb.current = onChange;
 
   useEffect(() => {
     if (!rec) return;
-    held.current.clear();
-    seen.current.clear();
+    heldMods.current.clear();
+    seenMods.current.clear();
+    heldKeys.current = [];
+    seenKeys.current = [];
     done.current = false;
     api.setKeyCapture(true);
     const finish = (v: string | null) => {
@@ -200,36 +222,62 @@ export function KeyCapture({ value, onChange, allowModifierOnly, allowClear = tr
     const un = on<KeyEvent>("key-event", (e) => {
       const name = canonicalKey(e.name) ?? e.name;
       const mod = modOfKey(name);
+
+      if (singleKeyOnly) {
+        if (!e.down) return;
+        if (name === "Escape") return finish(null);
+        if (name === "Backspace" && allowClear) return finish("");
+        return finish(name);
+      }
+
       if (mod) {
         if (e.down) {
-          held.current.add(mod);
-          seen.current.add(mod);
+          heldMods.current.add(mod);
+          seenMods.current.add(mod);
         } else {
-          held.current.delete(mod);
-          if (held.current.size === 0 && allowModifierOnly && seen.current.size) finish(MOD_ORDER.filter((m) => seen.current.has(m)).join("+"));
+          heldMods.current.delete(mod);
+          if (heldMods.current.size === 0 && heldKeys.current.length === 0 && seenKeys.current.length === 0 && allowModifierOnly && seenMods.current.size) {
+            finish(MOD_ORDER.filter((m) => seenMods.current.has(m)).join("+"));
+          }
         }
         return;
       }
-      if (!e.down) return;
-      if (held.current.size === 0 && name === "Escape") return finish(null);
-      if (held.current.size === 0 && name === "Backspace" && allowClear) return finish("");
-      const mods = MOD_ORDER.filter((m) => held.current.has(m));
-      finish([...mods, name].join("+"));
+
+      if (e.down) {
+        const alone = heldMods.current.size === 0 && heldKeys.current.length === 0 && seenKeys.current.length === 0;
+        if (alone && name === "Escape") return finish(null);
+        if (alone && name === "Backspace" && allowClear) return finish("");
+        if (!heldKeys.current.includes(name)) heldKeys.current.push(name);
+        if (!seenKeys.current.includes(name)) seenKeys.current.push(name);
+      } else {
+        heldKeys.current = heldKeys.current.filter((k) => k !== name);
+        if (seenKeys.current.length > 0) {
+          const mods = MOD_ORDER.filter((m) => seenMods.current.has(m));
+          finish([...mods, ...seenKeys.current].join("+"));
+        }
+      }
     });
-    const t = setTimeout(() => finish(null), 12000);
+    const t = setTimeout(() => finish(null), 15000);
     return () => {
       un();
       clearTimeout(t);
       api.setKeyCapture(false);
     };
-  }, [rec, allowModifierOnly, allowClear]);
+  }, [rec, allowModifierOnly, singleKeyOnly, allowClear]);
 
   return (
     <button
+      type="button"
       onClick={() => setRec((r) => !r)}
-      className={`min-w-[150px] h-8 px-2.5 rounded-lg border text-left flex items-center gap-2 ${rec ? "border-accent/60 bg-accent-soft" : "border-line bg-panel-2 hover:bg-panel-3"}`}
+      className={`${compact ? "min-w-[110px] h-7 px-2" : "min-w-[150px] h-8 px-2.5"} rounded-lg border text-left flex items-center gap-2 ${rec ? "border-accent/60 bg-accent-soft" : "border-line bg-panel-2 hover:bg-panel-3"}`}
     >
-      {rec ? <span className="text-fg text-[12.5px] animate-pulse">Press shortcut… (Esc cancel)</span> : <Kbd combo={value} />}
+      {rec ? (
+        <span className="text-fg text-[12px] animate-pulse">Press key(s)… (Esc cancel)</span>
+      ) : value ? (
+        <Kbd combo={value} />
+      ) : (
+        <span className="text-faint text-[12px]">{placeholder ?? "Not set"}</span>
+      )}
     </button>
   );
 }

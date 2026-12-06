@@ -13,8 +13,8 @@
 //!   with the current modifiers -> pass through / inject.
 
 use crate::action::{Action, InternalAction};
-use crate::config::{Config, When};
-use crate::keys::{self, Combo, m, vk};
+use crate::config::{Config, RuleOutput, When};
+use crate::keys::{self, Combo, KeyTrigger, m, vk};
 use crate::presets::{self, PresetKind};
 use crate::snippets::Snippet;
 use regex::Regex;
@@ -40,7 +40,7 @@ pub struct Cond {
 }
 
 impl Cond {
-    fn from_when(w: &When, warnings: &mut Vec<String>, ctx: &str) -> Cond {
+    pub fn from_when(w: &When, warnings: &mut Vec<String>, ctx: &str) -> Cond {
         let re = |s: &Option<String>, warnings: &mut Vec<String>| {
             s.as_ref().and_then(|p| match Regex::new(&format!("(?i){p}")) {
                 Ok(r) => Some(r),
@@ -108,20 +108,24 @@ fn cond_ok(c: &Option<Cond>, fg: &Foreground) -> bool {
 pub enum Target {
     Key(u16),
     Combo(Combo),
+    Sequence(Vec<Combo>),
+    Action(Action),
     Hyper,
     Layer(usize),
+    LayerToggle(usize),
     None,
 }
 
 #[derive(Clone, Debug)]
 pub enum RemapKind {
     Simple(Target),
-    TapHold { tap: Target, hold: Target },
+    TapHold { tap: Target, hold: Target, tap_ms: Option<u32> },
 }
 
 #[derive(Clone, Debug)]
 pub struct RemapRule {
     pub kind: RemapKind,
+    pub after_up: Option<Target>,
     pub cond: Option<Cond>,
 }
 
@@ -129,12 +133,15 @@ pub struct RemapRule {
 pub enum Output {
     Send(Vec<Combo>),
     Action(Action),
+    LayerToggle(usize),
+    None,
 }
 
 #[derive(Clone, Debug)]
 pub struct HotkeyRule {
-    pub combo: Combo,
+    pub trigger: KeyTrigger,
     pub out: Output,
+    pub after_up: Option<Target>,
     pub cond: Option<Cond>,
     /// Where it came from, for the UI / logs: `user`, `tool:apps`, `preset:macCommand/cmd-c`...
     pub source: String,
@@ -160,6 +167,8 @@ pub struct Compiled {
     pub enabled: bool,
     pub layers: Vec<LayerTable>,
     pub chords: Vec<ChordRule>,
+    /// Non-modifier keys used as custom modifiers (e.g. `F13` in `F13+V`) or keyboard gesture triggers.
+    pub custom_mods: HashSet<u16>,
     pub emergency: Option<Combo>,
     pub tap_hold_ms: u32,
     pub chord_ms: u32,
@@ -191,6 +200,56 @@ fn parse_target(s: &str, layer_names: &[String]) -> Result<Target, String> {
     }
 }
 
+fn target_from_rule_output(out: &RuleOutput, layer_names: &[String]) -> Result<Target, String> {
+    match out {
+        RuleOutput::None => Ok(Target::None),
+        RuleOutput::Key { key } => parse_target(key, layer_names),
+        RuleOutput::Send { keys: s } => {
+            let seq = keys::parse_sequence(s)?;
+            if seq.len() == 1 {
+                Ok(Target::Combo(seq[0]))
+            } else {
+                Ok(Target::Sequence(seq))
+            }
+        }
+        RuleOutput::Action { action } => Ok(Target::Action(action.0.clone())),
+        RuleOutput::Layer { layer, toggle } => {
+            let idx = layer_names
+                .iter()
+                .position(|n| n == layer)
+                .ok_or_else(|| format!("unknown layer `{layer}`"))?;
+            if *toggle {
+                Ok(Target::LayerToggle(idx))
+            } else {
+                Ok(Target::Layer(idx))
+            }
+        }
+    }
+}
+
+fn output_from_rule_output(out: &RuleOutput, layer_names: &[String]) -> Result<Output, String> {
+    match out {
+        RuleOutput::None => Ok(Output::None),
+        RuleOutput::Key { key } => {
+            let t = key.trim();
+            if t.eq_ignore_ascii_case("none") || t.eq_ignore_ascii_case("disabled") {
+                return Ok(Output::None);
+            }
+            let c = Combo::parse(t)?;
+            Ok(Output::Send(vec![c]))
+        }
+        RuleOutput::Send { keys: s } => keys::parse_sequence(s).map(Output::Send),
+        RuleOutput::Action { action } => Ok(Output::Action(action.0.clone())),
+        RuleOutput::Layer { layer, .. } => {
+            let idx = layer_names
+                .iter()
+                .position(|n| n == layer)
+                .ok_or_else(|| format!("unknown layer `{layer}`"))?;
+            Ok(Output::LayerToggle(idx))
+        }
+    }
+}
+
 fn output_of(send: &Option<String>, action: &Option<Action>) -> Result<Output, String> {
     match (send, action) {
         (Some(s), None) => keys::parse_sequence(s).map(Output::Send),
@@ -205,7 +264,47 @@ impl Compiled {
         let kb = &cfg.keyboard;
         let mut warnings = vec![];
         let mut layer_names = vec!["base".to_string()];
-        layer_names.extend(kb.layers.keys().cloned());
+        let mut ensure_layer = |name: &str| {
+            let n = name.trim();
+            if !n.is_empty() && n != "base" && !layer_names.iter().any(|x| x == n) {
+                layer_names.push(n.to_string());
+            }
+        };
+        for k in kb.layers.keys() {
+            ensure_layer(k);
+        }
+        // Discover all layers referenced by keyboard.rules and mouse.buttonRules
+        for r in &kb.rules {
+            if let Some(l) = &r.layer {
+                ensure_layer(l);
+            }
+            for o in [&r.to, &r.to_if_alone, &r.to_if_held_down, &r.to_after_key_up] {
+                if let Some(RuleOutput::Layer { layer, .. }) = o {
+                    ensure_layer(layer);
+                }
+            }
+        }
+        for g in &kb.gestures {
+            if let Some(l) = g.trigger.trim().strip_prefix("layer:") {
+                ensure_layer(l);
+            }
+        }
+        for br in &cfg.mouse.button_rules {
+            if let Some(l) = &br.hold_layer {
+                ensure_layer(l);
+            }
+            for o in [&br.on_tap, &br.on_release] {
+                if let Some(RuleOutput::Layer { layer, .. }) = o {
+                    ensure_layer(layer);
+                }
+            }
+            for ch in &br.chords {
+                if let RuleOutput::Layer { layer, .. } = &ch.output {
+                    ensure_layer(layer);
+                }
+            }
+        }
+
         let mut layers: Vec<LayerTable> = layer_names
             .iter()
             .map(|n| LayerTable {
@@ -213,6 +312,8 @@ impl Compiled {
                 ..Default::default()
             })
             .collect();
+        let mut custom_mods: HashSet<u16> = HashSet::new();
+        let mut chords = vec![];
 
         let add_remap = |table: &mut LayerTable,
                          from: &str,
@@ -228,41 +329,157 @@ impl Compiled {
             };
             let kind = match (to, tap, hold) {
                 (Some(t), None, None) => parse_target(t, &layer_names).map(RemapKind::Simple),
-                (None, Some(t), Some(h)) => {
-                    parse_target(t, &layer_names).and_then(|tap| parse_target(h, &layer_names).map(|hold| RemapKind::TapHold { tap, hold }))
-                }
+                (None, Some(t), Some(h)) => parse_target(t, &layer_names)
+                    .and_then(|tap| parse_target(h, &layer_names).map(|hold| RemapKind::TapHold { tap, hold, tap_ms: None })),
                 _ => Err("a remap needs `to`, or both `tap` and `hold`".into()),
             };
             match kind {
-                Ok(kind) => table.remaps.entry(from_vk).or_default().push(RemapRule { kind, cond }),
+                Ok(kind) => table.remaps.entry(from_vk).or_default().push(RemapRule {
+                    kind,
+                    after_up: None,
+                    cond,
+                }),
                 Err(e) => warnings.push(format!("{ctx}: {e}")),
             }
         };
 
-        let add_hotkey = |table: &mut LayerTable,
-                          keys_s: &str,
-                          out: Result<Output, String>,
-                          cond: Option<Cond>,
-                          source: String,
-                          warnings: &mut Vec<String>| {
-            let combo = match Combo::parse(keys_s) {
+        let mut add_hotkey = |layers: &mut Vec<LayerTable>,
+                              layer_idx: usize,
+                              keys_s: &str,
+                              out: Result<Output, String>,
+                              after_up: Option<Target>,
+                              cond: Option<Cond>,
+                              source: String,
+                              warnings: &mut Vec<String>| {
+            let trigger = match KeyTrigger::parse(keys_s) {
                 Ok(c) => c,
                 Err(e) => {
                     warnings.push(format!("{source}: {e}"));
                     return;
                 }
             };
+            for &em in &trigger.extra_mods {
+                custom_mods.insert(em);
+            }
             match out {
-                Ok(out) => table
-                    .hotkeys
-                    .entry(combo.key)
-                    .or_default()
-                    .push(HotkeyRule { combo, out, cond, source }),
+                Ok(out) => layers[layer_idx].hotkeys.entry(trigger.key).or_default().push(HotkeyRule {
+                    trigger,
+                    out,
+                    after_up,
+                    cond,
+                    source,
+                }),
                 Err(e) => warnings.push(format!("{source} ({keys_s}): {e}")),
             }
         };
 
-        // ---- user remaps / hotkeys (highest priority)
+        // ---- Karabiner-style keyboard.rules (highest priority)
+        for (i, r) in kb.rules.iter().enumerate() {
+            if !r.enabled || r.from.trim().is_empty() {
+                continue;
+            }
+            let ctx = format!("keyboard.rules[{i}]");
+            let cond = r.when.as_ref().map(|w| Cond::from_when(w, &mut warnings, &ctx));
+            let layer_idx = r
+                .layer
+                .as_deref()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty() && *s != "base")
+                .and_then(|n| layer_names.iter().position(|x| x == n))
+                .unwrap_or(0);
+            let after_up = match &r.to_after_key_up {
+                Some(o) => match target_from_rule_output(o, &layer_names) {
+                    Ok(t) => Some(t),
+                    Err(e) => {
+                        warnings.push(format!("{ctx}.toAfterKeyUp: {e}"));
+                        None
+                    }
+                },
+                None => None,
+            };
+
+            // Simultaneous chord rule
+            if let Some(sim) = r.simultaneous.as_deref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                let (Some(a), Some(b)) = (keys::vk_from_name(&r.from), keys::vk_from_name(sim)) else {
+                    warnings.push(format!("{ctx}: unknown chord key `{}` + `{sim}`", r.from));
+                    continue;
+                };
+                if let Some(o) = &r.to {
+                    match output_from_rule_output(o, &layer_names) {
+                        Ok(out) => chords.push(ChordRule { a, b, out, cond }),
+                        Err(e) => warnings.push(format!("{ctx}: {e}")),
+                    }
+                }
+                continue;
+            }
+
+            let trigger = match KeyTrigger::parse(&r.from) {
+                Ok(t) => t,
+                Err(e) => {
+                    warnings.push(format!("{ctx}: {e}"));
+                    continue;
+                }
+            };
+
+            if trigger.is_single_key() {
+                let from_vk = trigger.key;
+                if r.to_if_alone.is_some() || r.to_if_held_down.is_some() {
+                    let tap = match &r.to_if_alone {
+                        Some(o) => target_from_rule_output(o, &layer_names),
+                        None => Ok(Target::Key(keys::canonical_modifier_vk(from_vk))),
+                    };
+                    let hold = match &r.to_if_held_down {
+                        Some(o) => target_from_rule_output(o, &layer_names),
+                        None => match &r.to {
+                            Some(o) => target_from_rule_output(o, &layer_names),
+                            None => Ok(Target::Key(keys::canonical_modifier_vk(from_vk))),
+                        },
+                    };
+                    match (tap, hold) {
+                        (Ok(tap), Ok(hold)) => {
+                            layers[layer_idx].remaps.entry(from_vk).or_default().push(RemapRule {
+                                kind: RemapKind::TapHold {
+                                    tap,
+                                    hold,
+                                    tap_ms: r.tap_ms,
+                                },
+                                after_up,
+                                cond,
+                            });
+                        }
+                        (Err(e), _) | (_, Err(e)) => warnings.push(format!("{ctx}: {e}")),
+                    }
+                } else if let Some(o) = &r.to {
+                    match target_from_rule_output(o, &layer_names) {
+                        Ok(t) => {
+                            layers[layer_idx].remaps.entry(from_vk).or_default().push(RemapRule {
+                                kind: RemapKind::Simple(t),
+                                after_up,
+                                cond,
+                            });
+                        }
+                        Err(e) => warnings.push(format!("{ctx}: {e}")),
+                    }
+                } else if let Some(au) = after_up {
+                    // Key passes through on down, runs `toAfterKeyUp` on release
+                    layers[layer_idx].remaps.entry(from_vk).or_default().push(RemapRule {
+                        kind: RemapKind::Simple(Target::Key(keys::canonical_modifier_vk(from_vk))),
+                        after_up: Some(au),
+                        cond,
+                    });
+                }
+            } else {
+                // Multi-key trigger (standard modifiers and/or arbitrary extra_mods like F13+V)
+                let Some(o) = r.to.as_ref().or(r.to_if_alone.as_ref()) else {
+                    warnings.push(format!("{ctx}: combo rule `{}` needs an output", r.from));
+                    continue;
+                };
+                let out = output_from_rule_output(o, &layer_names);
+                add_hotkey(&mut layers, layer_idx, &r.from, out, after_up, cond, ctx, &mut warnings);
+            }
+        }
+
+        // ---- legacy user remaps / hotkeys
         for (i, r) in kb.remaps.iter().enumerate() {
             let cond = r.when.as_ref().map(|w| Cond::from_when(w, &mut warnings, "remap"));
             add_remap(
@@ -280,10 +497,10 @@ impl Compiled {
             let ctx = format!("keyboard.hotkeys[{i}]");
             let cond = h.when.as_ref().map(|w| Cond::from_when(w, &mut warnings, &ctx));
             let out = output_of(&h.send, &h.action.as_ref().map(|a| a.0.clone()));
-            add_hotkey(&mut layers[0], &h.keys, out, cond, ctx, &mut warnings);
+            add_hotkey(&mut layers, 0, &h.keys, out, None, cond, ctx, &mut warnings);
         }
-        for (li, (name, layer)) in kb.layers.iter().enumerate() {
-            let idx = li + 1;
+        for (name, layer) in &kb.layers {
+            let Some(idx) = layer_names.iter().position(|n| n == name) else { continue };
             for (i, r) in layer.remaps.iter().enumerate() {
                 let cond = r.when.as_ref().map(|w| Cond::from_when(w, &mut warnings, "remap"));
                 add_remap(
@@ -301,7 +518,7 @@ impl Compiled {
                 let ctx = format!("keyboard.layers.{name}.hotkeys[{i}]");
                 let cond = h.when.as_ref().map(|w| Cond::from_when(w, &mut warnings, &ctx));
                 let out = output_of(&h.send, &h.action.as_ref().map(|a| a.0.clone()));
-                add_hotkey(&mut layers[idx], &h.keys, out, cond, ctx, &mut warnings);
+                add_hotkey(&mut layers, idx, &h.keys, out, None, cond, ctx, &mut warnings);
             }
         }
 
@@ -311,9 +528,11 @@ impl Compiled {
                 continue;
             }
             add_hotkey(
-                &mut layers[0],
+                &mut layers,
+                0,
                 hk,
                 Ok(Output::Action(Action::ToolOpen { tool: tool.to_string() })),
+                None,
                 None,
                 format!("tools.{tool}.hotkey"),
                 &mut warnings,
@@ -329,9 +548,11 @@ impl Compiled {
                 let tpl = |t: &str| t.replace("{n}", &i.to_string());
                 if !vd.hotkeys.switch.is_empty() {
                     add_hotkey(
-                        &mut layers[0],
+                        &mut layers,
+                        0,
                         &tpl(&vd.hotkeys.switch),
                         Ok(Output::Action(Action::DesktopSwitch { index: i })),
+                        None,
                         excl.clone(),
                         "virtualDesktops.hotkeys.switch".into(),
                         &mut warnings,
@@ -339,9 +560,11 @@ impl Compiled {
                 }
                 if !vd.hotkeys.move_window.is_empty() {
                     add_hotkey(
-                        &mut layers[0],
+                        &mut layers,
+                        0,
                         &tpl(&vd.hotkeys.move_window),
                         Ok(Output::Action(Action::DesktopMoveWindow { index: i, follow: false })),
+                        None,
                         excl.clone(),
                         "virtualDesktops.hotkeys.moveWindow".into(),
                         &mut warnings,
@@ -349,9 +572,11 @@ impl Compiled {
                 }
                 if !vd.hotkeys.move_and_follow.is_empty() {
                     add_hotkey(
-                        &mut layers[0],
+                        &mut layers,
+                        0,
                         &tpl(&vd.hotkeys.move_and_follow),
                         Ok(Output::Action(Action::DesktopMoveWindow { index: i, follow: true })),
+                        None,
                         excl.clone(),
                         "virtualDesktops.hotkeys.moveAndFollow".into(),
                         &mut warnings,
@@ -360,9 +585,11 @@ impl Compiled {
             }
             if !vd.hotkeys.next.is_empty() {
                 add_hotkey(
-                    &mut layers[0],
+                    &mut layers,
+                    0,
                     &vd.hotkeys.next,
                     Ok(Output::Action(Action::DesktopNext)),
+                    None,
                     excl.clone(),
                     "virtualDesktops.hotkeys.next".into(),
                     &mut warnings,
@@ -370,9 +597,11 @@ impl Compiled {
             }
             if !vd.hotkeys.prev.is_empty() {
                 add_hotkey(
-                    &mut layers[0],
+                    &mut layers,
+                    0,
                     &vd.hotkeys.prev,
                     Ok(Output::Action(Action::DesktopPrev)),
+                    None,
                     excl.clone(),
                     "virtualDesktops.hotkeys.prev".into(),
                     &mut warnings,
@@ -394,7 +623,7 @@ impl Compiled {
                 let source = format!("preset:{}/{}", def.id, b.id);
                 match &b.kind {
                     PresetKind::Hotkey { keys, send, action } => {
-                        add_hotkey(&mut layers[0], keys, output_of(send, action), cond, source, &mut warnings);
+                        add_hotkey(&mut layers, 0, keys, output_of(send, action), None, cond, source, &mut warnings);
                     }
                     PresetKind::Remap { from, to, tap, hold } => {
                         add_remap(&mut layers[0], from, to, tap, hold, cond, &source, &mut warnings);
@@ -403,8 +632,36 @@ impl Compiled {
             }
         }
 
-        // ---- chords
-        let mut chords = vec![];
+        // ---- legacy chords
+        // Register any non-modifier keyboard gesture triggers & mouse button modifiers as custom_mods
+        for g in &kb.gestures {
+            if !g.enabled || g.trigger.trim().is_empty() || g.trigger.trim().starts_with("layer:") {
+                continue;
+            }
+            if let Ok(t) = KeyTrigger::parse(&g.trigger) {
+                for &em in &t.extra_mods {
+                    custom_mods.insert(em);
+                }
+                if t.key != 0 && !keys::is_modifier(t.key) {
+                    custom_mods.insert(t.key);
+                }
+            }
+        }
+        for br in &cfg.mouse.button_rules {
+            if !br.enabled {
+                continue;
+            }
+            if let Some(m_str) = br.modifier.as_deref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                if let Ok(t) = KeyTrigger::parse(m_str) {
+                    for &em in &t.extra_mods {
+                        custom_mods.insert(em);
+                    }
+                    if t.key != 0 && !keys::is_modifier(t.key) {
+                        custom_mods.insert(t.key);
+                    }
+                }
+            }
+        }
         for (i, ch) in kb.chords.iter().enumerate() {
             let ctx = format!("keyboard.chords[{i}]");
             if ch.keys.len() != 2 {
@@ -443,13 +700,13 @@ impl Compiled {
             vec![]
         };
 
-        // hotkey conflicts (same combo, both unconditional) -> warning
+        // hotkey conflicts (same trigger, both unconditional) -> warning
         for l in &layers {
             for list in l.hotkeys.values() {
-                let mut seen: HashSet<Combo> = HashSet::new();
+                let mut seen: HashSet<KeyTrigger> = HashSet::new();
                 for r in list.iter().filter(|r| r.cond.is_none()) {
-                    if !seen.insert(r.combo) {
-                        warnings.push(format!("{}: `{}` is already bound earlier and will never fire", r.source, r.combo));
+                    if !seen.insert(r.trigger.clone()) {
+                        warnings.push(format!("{}: `{}` is already bound earlier and will never fire", r.source, r.trigger));
                     }
                 }
             }
@@ -459,6 +716,7 @@ impl Compiled {
             enabled: kb.enabled,
             layers,
             chords,
+            custom_mods,
             emergency,
             tap_hold_ms: kb.timing.tap_hold_ms.max(50),
             chord_ms: kb.timing.chord_ms.max(10),
@@ -533,8 +791,10 @@ enum Down {
     Suppressed,
     /// We injected this logical key instead.
     Mapped(u16),
-    /// A hotkey fired while `mods` were active.
-    Hotkey { mods: u8, out: Output2 },
+    /// A hotkey fired while `mods` + `extra_mods` were active.
+    Hotkey { mods: u8, extra_mods: Vec<u16>, out: Output2 },
+    /// An arbitrary non-modifier key held as a custom modifier (`F13` in `F13+V`, or gesture trigger).
+    CustomMod { used: bool },
     Hyper,
     Layer(usize),
     TapHoldPending,
@@ -561,12 +821,15 @@ enum Pending {
 pub struct Engine {
     /// Physically held keys and how we handled their key-down.
     down: HashMap<u16, Down>,
+    /// Optional `to_after_key_up` target queued per physically held key.
+    after_up: HashMap<u16, Target>,
     /// Side-specific modifier VKs the OS currently believes are down.
     /// Kept separate from physical state (`down`) so hotkeys can cleanly release
     /// OS modifiers without re-pressing them (no Alt/Win menu flicker or stuck keys).
     os_mods: HashSet<u16>,
     hyper: u32,
     layers_active: Vec<usize>,
+    external_layers: Vec<usize>,
     toggled_layers: Vec<usize>,
     pending: Option<Pending>,
     paused: bool,
@@ -677,8 +940,57 @@ impl Engine {
 
     pub fn active_layers(&self) -> Vec<usize> {
         let mut v = self.toggled_layers.clone();
+        v.extend(self.external_layers.iter().copied());
         v.extend(self.layers_active.iter().copied());
         v
+    }
+
+    pub fn push_external_layer(&mut self, idx: usize) {
+        self.external_layers.push(idx);
+    }
+
+    pub fn pop_external_layer(&mut self, idx: usize) {
+        if let Some(p) = self.external_layers.iter().rposition(|l| *l == idx) {
+            self.external_layers.remove(p);
+        }
+    }
+
+    /// All physically held key VKs (used by mouse hook for arbitrary-key gesture triggers).
+    pub fn held_physical_keys(&self) -> Vec<u16> {
+        let mut v: Vec<u16> = self.down.keys().copied().collect();
+        v.sort_unstable();
+        v
+    }
+
+    /// Active custom modifier VKs (non-modifier keys currently held that are in `c.custom_mods`).
+    fn active_extra_mods(&self, c: &Compiled, exclude_vk: u16) -> Vec<u16> {
+        let mut v: Vec<u16> = self
+            .down
+            .keys()
+            .copied()
+            .filter(|&k| k != exclude_vk && c.custom_mods.contains(&k))
+            .collect();
+        v.sort_unstable();
+        v
+    }
+
+    /// Mark a physically held key as consumed (e.g. by a keyboard-triggered mouse gesture
+    /// or a mouse button rule with modifier) so releasing it does not trigger tap / alone behavior.
+    pub fn mark_key_consumed(&mut self, vk: u16) {
+        if let Some(Pending::TapHold { vk: pv, .. }) = &self.pending {
+            if *pv == vk {
+                self.pending = None;
+                self.down.insert(vk, Down::Suppressed);
+            }
+        }
+        if let Some(Down::CustomMod { used }) = self.down.get_mut(&vk) {
+            *used = true;
+        }
+        if let Some(bit) = keys::modifier_bit(vk) {
+            if bit & (m::ALT | m::WIN) != 0 {
+                self.mask_bits |= bit;
+            }
+        }
     }
 
     pub fn toggle_layer(&mut self, idx: usize) {
@@ -703,6 +1015,7 @@ impl Engine {
                 _ => {}
             }
         }
+        self.after_up.clear();
         let mut mods: Vec<u16> = self.os_mods.drain().collect();
         mods.sort_unstable();
         let needs_mask = mods
@@ -716,6 +1029,7 @@ impl Engine {
         }
         self.hyper = 0;
         self.layers_active.clear();
+        self.external_layers.clear();
         self.pending = None;
         self.mask_bits = 0;
         self.typed.clear();
@@ -871,12 +1185,12 @@ impl Engine {
         // auto-repeat handling
         if let Some(d) = self.down.get(&vkc).cloned() {
             match d {
-                Down::Hotkey { mods, out } => {
-                    if self.mods() != mods {
+                Down::Hotkey { mods, extra_mods, out } => {
+                    if self.mods() != mods || self.active_extra_mods(c, vkc) != extra_mods {
                         self.down.remove(&vkc);
                     } else {
                         let dec = match &out.0 {
-                            Output::Action(_) => Decision::suppress(vec![]),
+                            Output::Action(_) | Output::LayerToggle(_) | Output::None => Decision::suppress(vec![]),
                             Output::Send(seq) if seq.iter().all(|cb| keys::is_repeatable_combo(*cb)) => {
                                 let e = self.run_output(&out.0);
                                 Decision::suppress(e)
@@ -886,6 +1200,7 @@ impl Engine {
                         return prepend_effects(pre, dec);
                     }
                 }
+                Down::CustomMod { .. } => return prepend_effects(pre, Decision::suppress(vec![])),
                 Down::Passed => {
                     if keys::is_modifier(vkc) {
                         let cv = keys::canonical_modifier_vk(vkc);
@@ -924,10 +1239,13 @@ impl Engine {
         None
     }
 
-    fn find_hotkey<'c>(&self, c: &'c Compiled, key: u16, mods: u8, fg: &Foreground) -> Option<&'c HotkeyRule> {
+    fn find_hotkey<'c>(&self, c: &'c Compiled, key: u16, mods: u8, extra_mods: &[u16], fg: &Foreground) -> Option<&'c HotkeyRule> {
         for li in self.active_layers().iter().rev().chain(std::iter::once(&0usize)) {
             if let Some(list) = c.layers.get(*li).and_then(|l| l.hotkeys.get(&key)) {
-                if let Some(r) = list.iter().find(|r| r.combo.mods == mods && cond_ok(&r.cond, fg)) {
+                if let Some(r) = list
+                    .iter()
+                    .find(|r| r.trigger.mods == mods && r.trigger.extra_mods.as_slice() == extra_mods && cond_ok(&r.cond, fg))
+                {
                     return Some(r);
                 }
             }
@@ -936,7 +1254,39 @@ impl Engine {
     }
 
     fn process_down(&mut self, c: &Compiled, vkc: u16, env: &Env, allow_chord: bool, pre_has_inject: bool) -> Decision {
+        // First check if a hotkey with active custom modifiers (e.g. F13+V) matches directly
+        let extra = self.active_extra_mods(c, vkc);
+        if !extra.is_empty() {
+            let mods = self.mods();
+            if let Some(rule) = self.find_hotkey(c, vkc, mods, &extra, env.fg) {
+                let out = rule.out.clone();
+                if let Some(au) = &rule.after_up {
+                    self.after_up.insert(vkc, au.clone());
+                }
+                for &em in &extra {
+                    if let Some(Down::CustomMod { used }) = self.down.get_mut(&em) {
+                        *used = true;
+                    }
+                }
+                self.down.insert(
+                    vkc,
+                    Down::Hotkey {
+                        mods,
+                        extra_mods: extra,
+                        out: Output2(out.clone()),
+                    },
+                );
+                self.typed.clear();
+                let effects = self.run_output(&out);
+                self.note_consumed();
+                return Decision::suppress(effects);
+            }
+        }
+
         if let Some(rule) = self.find_remap(c, vkc, env.fg) {
+            if let Some(au) = &rule.after_up {
+                self.after_up.insert(vkc, au.clone());
+            }
             match rule.kind.clone() {
                 RemapKind::Simple(Target::None) => {
                     self.down.insert(vkc, Down::Suppressed);
@@ -946,6 +1296,16 @@ impl Engine {
                 RemapKind::Simple(Target::Combo(cb)) => {
                     self.down.insert(vkc, Down::Suppressed);
                     let e = self.run_output(&Output::Send(vec![cb]));
+                    return Decision::suppress(e);
+                }
+                RemapKind::Simple(Target::Sequence(seq)) => {
+                    self.down.insert(vkc, Down::Suppressed);
+                    let e = self.run_output(&Output::Send(seq));
+                    return Decision::suppress(e);
+                }
+                RemapKind::Simple(Target::Action(a)) => {
+                    self.down.insert(vkc, Down::Suppressed);
+                    let e = self.run_output(&Output::Action(a));
                     return Decision::suppress(e);
                 }
                 RemapKind::Simple(Target::Hyper) => {
@@ -958,12 +1318,22 @@ impl Engine {
                     self.down.insert(vkc, Down::Layer(i));
                     return Decision::suppress(vec![]);
                 }
-                RemapKind::TapHold { tap, hold } => {
+                RemapKind::Simple(Target::LayerToggle(i)) => {
+                    self.toggle_layer(i);
+                    self.down.insert(vkc, Down::Suppressed);
+                    return Decision::suppress(vec![]);
+                }
+                RemapKind::TapHold { tap, hold, tap_ms } => {
                     self.pending = Some(Pending::TapHold { vk: vkc, tap, hold });
                     self.down.insert(vkc, Down::TapHoldPending);
-                    return Decision::suppress(vec![Effect::SetTimer(c.tap_hold_ms)]);
+                    return Decision::suppress(vec![Effect::SetTimer(tap_ms.unwrap_or(c.tap_hold_ms).max(50))]);
                 }
             }
+        }
+        // Arbitrary key used as a custom modifier (e.g. F13 in `F13+V`) or keyboard gesture trigger
+        if c.custom_mods.contains(&vkc) && !keys::is_modifier(vkc) {
+            self.down.insert(vkc, Down::CustomMod { used: false });
+            return Decision::suppress(vec![]);
         }
         if allow_chord
             && self.pending.is_none()
@@ -989,12 +1359,22 @@ impl Engine {
             return Decision::suppress(vec![Effect::Inject(vec![Stroke::down(cv)])]);
         }
         let mods = self.mods();
-        if let Some(rule) = self.find_hotkey(c, l, mods, env.fg) {
+        let extra = self.active_extra_mods(c, phys);
+        if let Some(rule) = self.find_hotkey(c, l, mods, &extra, env.fg) {
             let out = rule.out.clone();
+            if let Some(au) = &rule.after_up {
+                self.after_up.insert(phys, au.clone());
+            }
+            for &em in &extra {
+                if let Some(Down::CustomMod { used }) = self.down.get_mut(&em) {
+                    *used = true;
+                }
+            }
             self.down.insert(
                 phys,
                 Down::Hotkey {
                     mods,
+                    extra_mods: extra,
                     out: Output2(out.clone()),
                 },
             );
@@ -1002,6 +1382,26 @@ impl Engine {
             let effects = self.run_output(&out);
             self.note_consumed();
             return Decision::suppress(effects);
+        }
+        if !extra.is_empty() {
+            if let Some(rule) = self.find_hotkey(c, l, mods, &[], env.fg) {
+                let out = rule.out.clone();
+                if let Some(au) = &rule.after_up {
+                    self.after_up.insert(phys, au.clone());
+                }
+                self.down.insert(
+                    phys,
+                    Down::Hotkey {
+                        mods,
+                        extra_mods: vec![],
+                        out: Output2(out.clone()),
+                    },
+                );
+                self.typed.clear();
+                let effects = self.run_output(&out);
+                self.note_consumed();
+                return Decision::suppress(effects);
+            }
         }
         if mods & m::HYPER != 0 {
             self.down.insert(phys, Down::Suppressed);
@@ -1017,21 +1417,21 @@ impl Engine {
         let os_bits = self.os_mods.iter().fold(0u8, |b, v| b | keys::modifier_bit(*v).unwrap_or(0));
         self.mask_bits &= !(os_bits & (m::ALT | m::WIN));
 
-        let mut extra = vec![];
+        let mut extra_eff = vec![];
         if let Some(e) = self.track_typed(c, l, mods, env) {
-            extra.push(e);
+            extra_eff.push(e);
         }
         if l == phys && sync.is_empty() && !pre_has_inject {
             self.down.insert(phys, Down::Passed);
             Decision {
                 suppress: false,
-                effects: extra,
+                effects: extra_eff,
             }
         } else {
             self.down.insert(phys, Down::Mapped(l));
             sync.push(Stroke::down(l));
             let mut e = vec![Effect::Inject(sync)];
-            e.extend(extra);
+            e.extend(extra_eff);
             Decision::suppress(e)
         }
     }
@@ -1040,6 +1440,7 @@ impl Engine {
 
     fn key_up(&mut self, c: &Compiled, vkc: u16, env: &Env) -> Decision {
         if self.paused || !c.enabled {
+            self.after_up.remove(&vkc);
             if let Some(d) = self.down.remove(&vkc) {
                 return match d {
                     Down::Passed => {
@@ -1053,12 +1454,16 @@ impl Engine {
             return Decision::pass();
         }
         let mut pre = vec![];
+        let after = self.after_up.remove(&vkc);
         match self.pending.clone() {
             Some(Pending::TapHold { vk: pv, tap, .. }) if pv == vkc => {
                 self.pending = None;
                 self.down.remove(&vkc);
                 let mut e = vec![Effect::KillTimer];
                 e.extend(self.tap(&tap));
+                if let Some(au) = after {
+                    e.extend(self.tap(&au));
+                }
                 return Decision::suppress(e);
             }
             Some(Pending::Chord { vk: pv }) if pv == vkc => {
@@ -1067,7 +1472,7 @@ impl Engine {
             _ => {}
         }
         let d = self.down.remove(&vkc);
-        let dec = match d {
+        let mut dec = match d {
             None => {
                 self.track_passthrough(vkc, false);
                 Decision::pass()
@@ -1099,6 +1504,13 @@ impl Engine {
                     Decision::suppress(vec![Effect::Inject(vec![Stroke::up(l)])])
                 }
             }
+            Some(Down::CustomMod { used }) => {
+                if used {
+                    Decision::suppress(vec![])
+                } else {
+                    Decision::suppress(vec![Effect::Inject(vec![Stroke::down(vkc), Stroke::up(vkc)])])
+                }
+            }
             Some(Down::Hyper) => {
                 self.hyper = self.hyper.saturating_sub(1);
                 Decision::suppress(vec![])
@@ -1115,6 +1527,9 @@ impl Engine {
             }
             Some(_) => Decision::suppress(vec![]),
         };
+        if let Some(au) = after {
+            dec.effects.extend(self.tap(&au));
+        }
         prepend_effects(pre, dec)
     }
 
@@ -1174,9 +1589,21 @@ impl Engine {
                 self.layers_active.push(i);
                 Target::Layer(i)
             }
+            Target::LayerToggle(i) => {
+                self.toggle_layer(i);
+                Target::LayerToggle(i)
+            }
             Target::Combo(cb) => {
                 e.extend(self.run_output(&Output::Send(vec![cb])));
                 Target::Combo(cb)
+            }
+            Target::Sequence(seq) => {
+                e.extend(self.run_output(&Output::Send(seq.clone())));
+                Target::Sequence(seq)
+            }
+            Target::Action(a) => {
+                e.extend(self.run_output(&Output::Action(a.clone())));
+                Target::Action(a)
             }
             Target::None => Target::None,
         };
@@ -1215,7 +1642,9 @@ impl Engine {
         match t {
             Target::Key(k) => vec![Effect::Inject(vec![Stroke::down(*k), Stroke::up(*k)])],
             Target::Combo(cb) => self.run_output(&Output::Send(vec![*cb])),
-            Target::Layer(i) => {
+            Target::Sequence(seq) => self.run_output(&Output::Send(seq.clone())),
+            Target::Action(a) => self.run_output(&Output::Action(a.clone())),
+            Target::Layer(i) | Target::LayerToggle(i) => {
                 self.toggle_layer(*i);
                 vec![]
             }
@@ -1251,6 +1680,11 @@ impl Engine {
 
     fn run_output(&mut self, out: &Output) -> Vec<Effect> {
         match out {
+            Output::None => vec![],
+            Output::LayerToggle(i) => {
+                self.toggle_layer(*i);
+                vec![]
+            }
             Output::Action(a) => {
                 let mut e = vec![];
                 let rel = self.release_os_mods();
@@ -1506,7 +1940,9 @@ mod tests {
 
     #[test]
     fn desktop_hotkeys_excluded_in_browsers() {
-        let cfg = base_cfg();
+        let mut cfg = base_cfg();
+        cfg.virtual_desktops.enabled = true;
+        cfg.virtual_desktops.hotkeys.switch = "Ctrl+{n}".into();
         let c = Compiled::compile(&cfg, &[]);
         let mut e = Engine::new();
         let fg = Foreground {
@@ -1566,6 +2002,7 @@ mod tests {
     #[test]
     fn ime_tap_alt_with_hotkeys_and_alt_tab() {
         let mut cfg = base_cfg();
+        cfg.tools.apps.hotkey = "Alt+Space".into();
         cfg.keyboard.presets.insert(
             "macIme".into(),
             PresetConfig {
@@ -1632,7 +2069,10 @@ mod tests {
 
     #[test]
     fn self_heals_dropped_modifier_or_hotkey_keyup() {
-        let cfg = base_cfg();
+        let mut cfg = base_cfg();
+        cfg.tools.apps.hotkey = "Alt+Space".into();
+        cfg.virtual_desktops.enabled = true;
+        cfg.virtual_desktops.hotkeys.switch = "Ctrl+{n}".into();
         let c = Compiled::compile(&cfg, &[]);
         let fg = Foreground::default();
         let mut e = Engine::new();
@@ -1787,8 +2227,145 @@ mod tests {
     }
 
     #[test]
-    fn default_config_compiles_cleanly() {
-        let c = Compiled::compile(&Config::default(), &[]);
+    fn default_config_compiles_cleanly_with_no_forced_bindings() {
+        let cfg = Config::default();
+        let c = Compiled::compile(&cfg, &[]);
         assert!(c.warnings.is_empty(), "{:#?}", c.warnings);
+        assert!(c.layers[0].hotkeys.is_empty(), "defaults should have no active hotkeys");
+        assert!(c.layers[0].remaps.is_empty(), "defaults should have no active remaps");
+        assert!(c.chords.is_empty());
+        assert!(!cfg.virtual_desktops.enabled);
+        assert!(!cfg.window_manager.drag_anywhere.enabled);
+        assert_eq!(cfg.window_manager.zones.monitors.get("default").map(String::as_str), Some("auto"));
+    }
+
+    #[test]
+    fn arbitrary_key_modifier_f13_plus_v() {
+        use crate::action::ActionSpec;
+        use crate::config::KeyRule;
+        const F13: u16 = 0x7C;
+
+        let mut cfg = base_cfg();
+        cfg.keyboard.rules.push(KeyRule {
+            id: "r1".into(),
+            from: "F13+V".into(),
+            to: Some(RuleOutput::Action {
+                action: ActionSpec(Action::ToolOpen { tool: "processes".into() }),
+            }),
+            ..Default::default()
+        });
+        let c = Compiled::compile(&cfg, &[]);
+        assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+        assert!(c.custom_mods.contains(&F13));
+        let fg = Foreground::default();
+        let env = env_for(&fg);
+        let mut e = Engine::new();
+
+        // Hold F13 + press V -> opens processes, releasing F13 sends nothing
+        assert!(e.on_key(&c, F13, true, &env).suppress);
+        let d = e.on_key(&c, V, true, &env);
+        assert!(d.suppress);
+        assert_eq!(runs(&d), vec![Action::ToolOpen { tool: "processes".into() }]);
+        assert!(e.on_key(&c, V, false, &env).suppress);
+        let d_up = e.on_key(&c, F13, false, &env);
+        assert!(d_up.suppress && strokes(&d_up).is_empty());
+
+        // Tap F13 alone -> emits F13 down+up
+        assert!(e.on_key(&c, F13, true, &env).suppress);
+        let d_tap = e.on_key(&c, F13, false, &env);
+        assert_eq!(strokes(&d_tap), vec![Stroke::down(F13), Stroke::up(F13)]);
+
+        // If F13 was consumed by a keyboard mouse gesture, release emits nothing
+        assert!(e.on_key(&c, F13, true, &env).suppress);
+        e.mark_key_consumed(F13);
+        let d_gest = e.on_key(&c, F13, false, &env);
+        assert!(d_gest.suppress && strokes(&d_gest).is_empty());
+    }
+
+    #[test]
+    fn karabiner_parent_layer_with_tap_hold_and_after_up() {
+        use crate::action::ActionSpec;
+        use crate::config::KeyRule;
+        const F13: u16 = 0x7C;
+
+        let mut cfg = base_cfg();
+        cfg.keyboard.rules.push(KeyRule {
+            id: "parent".into(),
+            from: "F13".into(),
+            to_if_alone: Some(RuleOutput::Key { key: "Escape".into() }),
+            to_if_held_down: Some(RuleOutput::Layer {
+                layer: "nav".into(),
+                toggle: false,
+            }),
+            to_after_key_up: Some(RuleOutput::Send { keys: "F14".into() }),
+            ..Default::default()
+        });
+        cfg.keyboard.rules.push(KeyRule {
+            id: "child-v".into(),
+            layer: Some("nav".into()),
+            from: "V".into(),
+            to: Some(RuleOutput::Action {
+                action: ActionSpec(Action::ToolOpen { tool: "processes".into() }),
+            }),
+            ..Default::default()
+        });
+        let c = Compiled::compile(&cfg, &[]);
+        assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+        let fg = Foreground::default();
+        let env = env_for(&fg);
+        let mut e = Engine::new();
+
+        // Hold F13 + V -> resolves hold (nav layer), runs child rule, then F13 up sends F14
+        assert!(e.on_key(&c, F13, true, &env).suppress);
+        let d = e.on_key(&c, V, true, &env);
+        assert_eq!(runs(&d), vec![Action::ToolOpen { tool: "processes".into() }]);
+        e.on_key(&c, V, false, &env);
+        let d_up = e.on_key(&c, F13, false, &env);
+        assert_eq!(strokes(&d_up), vec![Stroke::down(0x7D), Stroke::up(0x7D)]);
+
+        // Plain V after F13 up passes through normally
+        assert!(!e.on_key(&c, V, true, &env).suppress);
+        e.on_key(&c, V, false, &env);
+
+        // Quick tap F13 alone -> Escape + F14 (after_up)
+        e.on_key(&c, F13, true, &env);
+        let d_tap = e.on_key(&c, F13, false, &env);
+        assert_eq!(
+            strokes(&d_tap),
+            vec![Stroke::down(vk::ESCAPE), Stroke::up(vk::ESCAPE), Stroke::down(0x7D), Stroke::up(0x7D)]
+        );
+    }
+
+    #[test]
+    fn mouse_external_layer_activates_child_rules() {
+        use crate::action::ActionSpec;
+        use crate::config::KeyRule;
+
+        let mut cfg = base_cfg();
+        cfg.keyboard.rules.push(KeyRule {
+            id: "m-child".into(),
+            layer: Some("mouse-layer".into()),
+            from: "V".into(),
+            to: Some(RuleOutput::Action {
+                action: ActionSpec(Action::WindowMaximize),
+            }),
+            ..Default::default()
+        });
+        let c = Compiled::compile(&cfg, &[]);
+        let idx = c.layer_index("mouse-layer").unwrap();
+        let fg = Foreground::default();
+        let env = env_for(&fg);
+        let mut e = Engine::new();
+
+        assert!(!e.on_key(&c, V, true, &env).suppress);
+        e.on_key(&c, V, false, &env);
+
+        e.push_external_layer(idx);
+        let d = e.on_key(&c, V, true, &env);
+        assert_eq!(runs(&d), vec![Action::WindowMaximize]);
+        e.on_key(&c, V, false, &env);
+
+        e.pop_external_layer(idx);
+        assert!(!e.on_key(&c, V, true, &env).suppress);
     }
 }
