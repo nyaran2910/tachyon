@@ -1,9 +1,12 @@
 name: Release
 
+# Run manually (Actions → Release → Run workflow) after pushing a version tag.
 on:
-  push:
-    tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to build and release (e.g. v0.2.0)"
+        required: true
 
 permissions:
   contents: write
@@ -13,6 +16,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -24,8 +29,8 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          tagName: ${{ github.ref_name }}
-          releaseName: Tachyon ${{ github.ref_name }}
+          tagName: ${{ inputs.tag }}
+          releaseName: Tachyon ${{ inputs.tag }}
           releaseBody: See the README for features and the changelog in the release notes.
           releaseDraft: false
           prerelease: true
