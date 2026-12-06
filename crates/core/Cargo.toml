@@ -1,0 +1,16 @@
+[package]
+name = "tachyon-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "OS-independent core logic for Tachyon (config, keymap engine, fuzzy search, language detection, layouts)"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+schemars.workspace = true
+regex.workspace = true
+nucleo-matcher = "0.3"
+rayon = "1"
+serde_path_to_error = "0.1"

@@ -1,0 +1,161 @@
+//! FancyZones-style drag snapping: while dragging a window, hold the activation
+//! key (Shift) to show zones; release the mouse over a zone to snap into it.
+//! Hold the span key (Ctrl) as well to cover several zones.
+
+use crate::overlay;
+use crate::state::APP;
+use crate::win;
+use crate::wm::{self, Monitor};
+use parking_lot::Mutex;
+use std::sync::atomic::{AtomicIsize, Ordering};
+use tachyon_core::keys::{Combo, m};
+use tachyon_core::layout::{self, Rect};
+use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, KillTimer, SetTimer};
+
+pub const ZONES_TIMER: usize = 77;
+pub static MSG_HWND: AtomicIsize = AtomicIsize::new(0);
+
+struct Session {
+    hwnd: isize,
+    start_size: (i32, i32),
+    monitor: Option<isize>,
+    zones: Vec<Rect>,
+    first: Option<usize>,
+    active: Vec<usize>,
+    showing: bool,
+}
+
+static SESSION: Mutex<Option<Session>> = Mutex::new(None);
+
+fn key_held(name: &str) -> bool {
+    let bits = Combo::parse(name)
+        .map(|c| c.mods | tachyon_core::keys::modifier_bit(c.key).unwrap_or(0))
+        .unwrap_or(0);
+    let check = |v: i32| unsafe { (GetAsyncKeyState(v) as u16 & 0x8000) != 0 };
+    if bits == 0 {
+        return false;
+    }
+    (bits & m::SHIFT == 0 || check(0x10))
+        && (bits & m::CTRL == 0 || check(0x11))
+        && (bits & m::ALT == 0 || check(0x12))
+        && (bits & m::WIN == 0 || check(0x5B) || check(0x5C))
+}
+
+pub fn begin(h: HWND) {
+    let cfg = APP.config.load();
+    if !cfg.window_manager.zones.enabled || win::is_own_window(h) {
+        return;
+    }
+    let r = wm::visible_rect(h);
+    *SESSION.lock() = Some(Session {
+        hwnd: win::hval(h),
+        start_size: (r.w, r.h),
+        monitor: None,
+        zones: vec![],
+        first: None,
+        active: vec![],
+        showing: false,
+    });
+    let mh = MSG_HWND.load(Ordering::SeqCst);
+    unsafe {
+        SetTimer(Some(win::hwnd(mh)), ZONES_TIMER, 16, None);
+    }
+}
+
+fn zones_for(mon: &Monitor, name: &str) -> Vec<Rect> {
+    let cfg = APP.config.load();
+    let z = &cfg.window_manager.zones;
+    let short = name.trim_start_matches("\\\\.\\");
+    let layout_name = z
+        .monitors
+        .iter()
+        .find(|(k, _)| k.as_str() != "default" && (k.as_str() == name || k.as_str() == short))
+        .map(|(_, v)| v.clone())
+        .or_else(|| z.monitors.get("default").cloned())
+        .unwrap_or_default();
+    let gap = cfg.window_manager.gap;
+    match z.layouts.get(&layout_name).or_else(|| z.layouts.values().next()) {
+        Some(l) => layout::zone_rects(l, mon.work, gap),
+        None => layout::zone_rects(
+            &tachyon_core::config::ZoneLayout::Columns {
+                ratios: vec![1.0, 1.0, 1.0],
+            },
+            mon.work,
+            gap,
+        ),
+    }
+}
+
+pub fn tick() {
+    let mut guard = SESSION.lock();
+    let Some(s) = guard.as_mut() else { return };
+    let cfg = APP.config.load();
+    let z = &cfg.window_manager.zones;
+    if !key_held(&z.activation_key) {
+        if s.showing {
+            overlay::hide_zones();
+            s.showing = false;
+            s.active.clear();
+            s.first = None;
+        }
+        return;
+    }
+    let mut pt = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut pt);
+    }
+    let Some((mon, name)) = wm::monitor_at(pt.x, pt.y) else { return };
+    if s.monitor != Some(mon.handle) {
+        s.monitor = Some(mon.handle);
+        s.zones = zones_for(&mon, &name);
+        s.first = None;
+    }
+    let cur = s.zones.iter().position(|r| r.contains(pt.x, pt.y));
+    let span = key_held(&z.span_key);
+    match (cur, span) {
+        (Some(c), true) => {
+            let first = *s.first.get_or_insert(c);
+            let bbox = s.zones[first].union(&s.zones[c]);
+            s.active = s
+                .zones
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.x < bbox.right() && r.right() > bbox.x && r.y < bbox.bottom() && r.bottom() > bbox.y)
+                .map(|(i, _)| i)
+                .collect();
+        }
+        (Some(c), false) => {
+            s.first = Some(c);
+            s.active = vec![c];
+        }
+        (None, _) => s.active.clear(),
+    }
+    overlay::show_zones(mon.full, s.zones.clone(), s.active.clone());
+    s.showing = true;
+}
+
+pub fn end(h: HWND) {
+    let mh = MSG_HWND.load(Ordering::SeqCst);
+    unsafe {
+        let _ = KillTimer(Some(win::hwnd(mh)), ZONES_TIMER);
+    }
+    let Some(s) = SESSION.lock().take() else { return };
+    if s.showing {
+        overlay::hide_zones();
+    }
+    if !s.showing || s.active.is_empty() || s.hwnd != win::hval(h) {
+        return;
+    }
+    let now = wm::visible_rect(h);
+    if (now.w - s.start_size.0).abs() > 2 || (now.h - s.start_size.1).abs() > 2 {
+        return; // it was a resize, not a move
+    }
+    let target = s.active.iter().skip(1).fold(s.zones[s.active[0]], |acc, i| acc.union(&s.zones[*i]));
+    // let the system finish its own move first
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        wm::set_visible_rect(win::hwnd(s.hwnd), target);
+    });
+}

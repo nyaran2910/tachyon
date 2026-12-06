@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2c2c2e"/>
+      <stop offset="1" stop-color="#0a0a0b"/>
+    </linearGradient>
+    <linearGradient id="trail" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0.95"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.9"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="sheen" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.16"/>
+      <stop offset="0.5" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <rect x="32" y="32" width="960" height="960" rx="224" fill="url(#bg)"/>
+  <rect x="32" y="32" width="960" height="960" rx="224" fill="url(#sheen)"/>
+  <rect x="33" y="33" width="958" height="958" rx="223" fill="none" stroke="#ffffff" stroke-opacity="0.14" stroke-width="4"/>
+  <g stroke-linecap="round">
+    <line x1="190" y1="428" x2="610" y2="428" stroke="url(#trail)" stroke-width="40"/>
+    <line x1="250" y1="530" x2="630" y2="530" stroke="url(#trail)" stroke-width="58"/>
+    <line x1="210" y1="632" x2="610" y2="632" stroke="url(#trail)" stroke-width="40"/>
+  </g>
+  <circle cx="690" cy="530" r="170" fill="url(#glow)"/>
+  <circle cx="690" cy="530" r="86" fill="#ffffff"/>
+</svg>

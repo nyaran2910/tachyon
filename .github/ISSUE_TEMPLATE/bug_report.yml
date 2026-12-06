@@ -1,0 +1,23 @@
+name: Bug report
+description: Something does not work as expected
+labels: [bug]
+body:
+  - type: textarea
+    attributes:
+      label: What happened?
+      description: Steps to reproduce, what you expected and what happened instead.
+    validations:
+      required: true
+  - type: input
+    attributes:
+      label: Windows version
+      placeholder: "e.g. Windows 11 24H2 (26100.2605)"
+  - type: input
+    attributes:
+      label: Keyboard layout
+      placeholder: "e.g. JIS, Keychron B1 Pro"
+  - type: textarea
+    attributes:
+      label: Relevant config / logs
+      description: Parts of config.json and %LOCALAPPDATA%\Tachyon\logs (remove anything private).
+      render: text
