@@ -3,12 +3,13 @@
 //! and hosts the native overlay windows.
 
 use crate::state::{APP, Job, dispatch};
-use crate::{clipboard, overlay, rawinput, win, zones};
+use crate::{clipboard, hook, overlay, rawinput, win, zones};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::DataExchange::AddClipboardFormatListener;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::RemoteDesktop::{NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
 use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -62,13 +63,37 @@ pub fn start() {
                     tracing::warn!("clipboard listener: {e}");
                 }
             }
+            if let Err(e) = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) {
+                tracing::warn!("WTSRegisterSessionNotification: {e}");
+            }
             clipboard::set_listener_hwnd(hwnd);
-            let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+            let skip_own = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
             let hooks: Vec<HWINEVENTHOOK> = if !on("winevents") {
                 vec![]
             } else {
                 vec![
-                    SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(win_event), 0, 0, flags),
+                    // Track ALL foreground windows (including tachyon.exe) so per-app
+                    // exclusions and presets know when Tachyon's own popup/settings is focused.
+                    SetWinEventHook(
+                        EVENT_SYSTEM_FOREGROUND,
+                        EVENT_SYSTEM_FOREGROUND,
+                        None,
+                        Some(win_event),
+                        0,
+                        0,
+                        WINEVENT_OUTOFCONTEXT,
+                    ),
+                    // Secure Desktop switch (UAC, Ctrl+Alt+Del, Lock screen): reset hook state
+                    // immediately so no modifier or key can ever stay stuck.
+                    SetWinEventHook(
+                        EVENT_SYSTEM_DESKTOPSWITCH,
+                        EVENT_SYSTEM_DESKTOPSWITCH,
+                        None,
+                        Some(win_event),
+                        0,
+                        0,
+                        WINEVENT_OUTOFCONTEXT,
+                    ),
                     SetWinEventHook(
                         EVENT_SYSTEM_MOVESIZESTART,
                         EVENT_SYSTEM_MOVESIZEEND,
@@ -76,10 +101,10 @@ pub fn start() {
                         Some(win_event),
                         0,
                         0,
-                        flags,
+                        skip_own,
                     ),
-                    SetWinEventHook(EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE, None, Some(win_event), 0, 0, flags),
-                    SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, None, Some(win_event), 0, 0, flags),
+                    SetWinEventHook(EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE, None, Some(win_event), 0, 0, skip_own),
+                    SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, None, Some(win_event), 0, 0, skip_own),
                 ]
             };
             tracing::info!(
@@ -87,7 +112,7 @@ pub fn start() {
                 hooks.iter().filter(|h| !h.0.is_null()).count()
             );
             let fg = GetForegroundWindow();
-            if !fg.0.is_null() && !win::is_own_window(fg) {
+            if !fg.0.is_null() {
                 update_foreground(fg);
             }
             let mut msg = MSG::default();
@@ -106,10 +131,16 @@ fn update_foreground(h: HWND) {
         let tid = GetWindowThreadProcessId(h, None);
         APP.foreground_hkl.store(GetKeyboardLayout(tid).0 as isize, Ordering::Relaxed);
     }
-    APP.last_external_hwnd.store(win::hval(h), Ordering::Relaxed);
+    if !win::is_own_window(h) {
+        APP.last_external_hwnd.store(win::hval(h), Ordering::Relaxed);
+    }
 }
 
 unsafe extern "system" fn win_event(_hook: HWINEVENTHOOK, event: u32, h: HWND, id_object: i32, id_child: i32, _thread: u32, _time: u32) {
+    if event == EVENT_SYSTEM_DESKTOPSWITCH {
+        hook::reset_state();
+        return;
+    }
     if h.0.is_null() {
         return;
     }
@@ -142,6 +173,16 @@ unsafe extern "system" fn msg_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> L
             }
             WM_CLIPBOARDUPDATE => {
                 clipboard::on_update();
+                LRESULT(0)
+            }
+            WM_WTSSESSION_CHANGE => {
+                let ev = w.0 as u32;
+                if matches!(
+                    ev,
+                    WTS_SESSION_LOCK | WTS_SESSION_UNLOCK | WTS_CONSOLE_DISCONNECT | WTS_REMOTE_DISCONNECT
+                ) {
+                    hook::reset_state();
+                }
                 LRESULT(0)
             }
             WM_TIMER if w.0 == zones::ZONES_TIMER => {

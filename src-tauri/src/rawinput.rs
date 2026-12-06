@@ -129,6 +129,7 @@ pub fn register(hwnd: HWND) {
 pub fn restore() {
     CUSTOM.store(None);
     SCROLL.store(None);
+    crate::hook::set_custom_pointer_active(false);
     *APPLIED.lock() = None;
     if let Some((s, m)) = *ORIGINAL.lock() {
         spi_set(s, m);
@@ -156,24 +157,20 @@ pub fn reapply() {
 
 pub fn on_input(lparam: LPARAM) {
     unsafe {
-        let mut size = 0u32;
         let hdr = std::mem::size_of::<RAWINPUTHEADER>() as u32;
-        GetRawInputData(HRAWINPUT(lparam.0 as *mut c_void), RID_INPUT, None, &mut size, hdr);
-        if size == 0 || size > 1024 {
-            return;
-        }
-        let mut buf = vec![0u8; size as usize];
+        let mut stack_buf = [0u8; 128];
+        let mut size = stack_buf.len() as u32;
         let got = GetRawInputData(
             HRAWINPUT(lparam.0 as *mut c_void),
             RID_INPUT,
-            Some(buf.as_mut_ptr() as *mut c_void),
+            Some(stack_buf.as_mut_ptr() as *mut c_void),
             &mut size,
             hdr,
         );
-        if got == u32::MAX || got == 0 {
+        if got == u32::MAX || got < hdr {
             return;
         }
-        let ri = &*(buf.as_ptr() as *const RAWINPUT);
+        let ri = &*(stack_buf.as_ptr() as *const RAWINPUT);
         if ri.header.dwType != RIM_TYPEMOUSE.0 {
             return;
         }
@@ -282,14 +279,17 @@ fn apply_profile(p: Option<&DeviceProfile>) {
                 multiplier: ptr.multiplier,
                 curve: ptr.curve.clone(),
             })));
+            crate::hook::set_custom_pointer_active(true);
         }
         Some(ptr) => {
             spi_set(ptr.speed, if ptr.acceleration { [6, 10, 1] } else { [0, 0, 0] });
             CUSTOM.store(None);
+            crate::hook::set_custom_pointer_active(false);
         }
         None => {
             spi_set(original.0, original.1);
             CUSTOM.store(None);
+            crate::hook::set_custom_pointer_active(false);
         }
     }
     SCROLL.store(p.and_then(|p| p.scroll.clone()).map(Arc::new));

@@ -240,12 +240,11 @@ pub fn run() {
             }
             if let Some(w) = app.get_webview_window("popup") {
                 round_corners(&w);
-                let w2 = w.clone();
                 w.on_window_event(move |e| match e {
                     WindowEvent::Focused(false) => popup::on_blur(),
                     WindowEvent::CloseRequested { api, .. } => {
                         api.prevent_close();
-                        let _ = w2.hide();
+                        popup::hide(false);
                     }
                     _ => {}
                 });

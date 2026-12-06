@@ -19,8 +19,14 @@ export function TranslateTool({ initial }: { initial: string }) {
     const f = () => ta.current?.focus();
     window.addEventListener("focus", f);
     f();
+    const raf = requestAnimationFrame(f);
+    const t = setTimeout(f, 40);
     ta.current?.select();
-    return () => window.removeEventListener("focus", f);
+    return () => {
+      window.removeEventListener("focus", f);
+      cancelAnimationFrame(raf);
+      clearTimeout(t);
+    };
   }, []);
 
   useEffect(() => {

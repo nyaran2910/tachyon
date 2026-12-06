@@ -339,6 +339,49 @@ pub fn modifier_vk(bit: u8) -> u16 {
     }
 }
 
+/// Normalize generic modifier VKs (`SHIFT`/`CONTROL`/`MENU`) to side-specific left VKs
+/// so `os_mods` and `SendInput` never mix generic and side-specific codes.
+pub fn canonical_modifier_vk(v: u16) -> u16 {
+    match v {
+        vk::SHIFT => vk::LSHIFT,
+        vk::CONTROL => vk::LCONTROL,
+        vk::MENU => vk::LMENU,
+        other => other,
+    }
+}
+
+/// Whether a synthetic key combo is safe to fire repeatedly on key auto-repeat.
+/// Navigation and deletion keys repeat naturally; destructive or one-shot shortcuts
+/// (`Alt+F4`, `Ctrl+W`, `Ctrl+Q`, `Ctrl+T`, `Ctrl+N`, etc.) must not repeat.
+pub fn is_repeatable_combo(c: Combo) -> bool {
+    let nav_or_edit = matches!(
+        c.key,
+        vk::BACK
+            | vk::DELETE
+            | vk::LEFT
+            | vk::RIGHT
+            | vk::UP
+            | vk::DOWN
+            | vk::HOME
+            | vk::END
+            | vk::PRIOR
+            | vk::NEXT
+            | vk::SPACE
+            | vk::TAB
+            | vk::RETURN
+    );
+    if nav_or_edit {
+        // Alt+Tab / Alt+Enter / Win+Tab should not spam; Ctrl/Shift navigation repeats cleanly.
+        return c.mods & (m::ALT | m::WIN) == 0;
+    }
+    // Undo (Ctrl+Z) and Redo (Ctrl+Y / Ctrl+Shift+Z) are commonly held to step back/forward.
+    if (c.key == 0x5A || c.key == 0x59) && (c.mods == m::CTRL || c.mods == (m::CTRL | m::SHIFT)) {
+        return true;
+    }
+    // Plain un-modified character keys (if any) can repeat.
+    c.mods == 0
+}
+
 /// A key plus modifiers, e.g. `Ctrl+Shift+T`. `key == 0` means "modifiers only".
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub struct Combo {

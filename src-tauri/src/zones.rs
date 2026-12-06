@@ -7,7 +7,7 @@ use crate::state::APP;
 use crate::win;
 use crate::wm::{self, Monitor};
 use parking_lot::Mutex;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use tachyon_core::keys::{Combo, m};
 use tachyon_core::layout::{self, Rect};
 use windows::Win32::Foundation::{HWND, POINT};
@@ -16,10 +16,17 @@ use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, KillTimer, SetTimer}
 
 pub const ZONES_TIMER: usize = 77;
 pub static MSG_HWND: AtomicIsize = AtomicIsize::new(0);
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+
+pub fn is_active() -> bool {
+    ACTIVE.load(Ordering::Relaxed)
+}
 
 struct Session {
     hwnd: isize,
     start_size: (i32, i32),
+    act_bits: u8,
+    span_bits: u8,
     monitor: Option<isize>,
     zones: Vec<Rect>,
     first: Option<usize>,
@@ -29,14 +36,17 @@ struct Session {
 
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 
-fn key_held(name: &str) -> bool {
-    let bits = Combo::parse(name)
+fn parse_mod_bits(name: &str) -> u8 {
+    Combo::parse(name)
         .map(|c| c.mods | tachyon_core::keys::modifier_bit(c.key).unwrap_or(0))
-        .unwrap_or(0);
-    let check = |v: i32| unsafe { (GetAsyncKeyState(v) as u16 & 0x8000) != 0 };
+        .unwrap_or(0)
+}
+
+fn bits_held(bits: u8) -> bool {
     if bits == 0 {
         return false;
     }
+    let check = |v: i32| unsafe { (GetAsyncKeyState(v) as u16 & 0x8000) != 0 };
     (bits & m::SHIFT == 0 || check(0x10))
         && (bits & m::CTRL == 0 || check(0x11))
         && (bits & m::ALT == 0 || check(0x12))
@@ -49,15 +59,20 @@ pub fn begin(h: HWND) {
         return;
     }
     let r = wm::visible_rect(h);
+    let act_bits = parse_mod_bits(&cfg.window_manager.zones.activation_key);
+    let span_bits = parse_mod_bits(&cfg.window_manager.zones.span_key);
     *SESSION.lock() = Some(Session {
         hwnd: win::hval(h),
         start_size: (r.w, r.h),
+        act_bits,
+        span_bits,
         monitor: None,
         zones: vec![],
         first: None,
         active: vec![],
         showing: false,
     });
+    ACTIVE.store(true, Ordering::Relaxed);
     let mh = MSG_HWND.load(Ordering::SeqCst);
     unsafe {
         SetTimer(Some(win::hwnd(mh)), ZONES_TIMER, 16, None);
@@ -91,9 +106,22 @@ fn zones_for(mon: &Monitor, name: &str) -> Vec<Rect> {
 pub fn tick() {
     let mut guard = SESSION.lock();
     let Some(s) = guard.as_mut() else { return };
-    let cfg = APP.config.load();
-    let z = &cfg.window_manager.zones;
-    if !key_held(&z.activation_key) {
+    // If the window's size changed, the user is resizing rather than moving:
+    // stop polling immediately so zones never add overhead or flicker during resize.
+    let now = wm::visible_rect(win::hwnd(s.hwnd));
+    if (now.w - s.start_size.0).abs() > 2 || (now.h - s.start_size.1).abs() > 2 {
+        if s.showing {
+            overlay::hide_zones();
+        }
+        *guard = None;
+        ACTIVE.store(false, Ordering::Relaxed);
+        let mh = MSG_HWND.load(Ordering::SeqCst);
+        unsafe {
+            let _ = KillTimer(Some(win::hwnd(mh)), ZONES_TIMER);
+        }
+        return;
+    }
+    if !bits_held(s.act_bits) {
         if s.showing {
             overlay::hide_zones();
             s.showing = false;
@@ -113,7 +141,7 @@ pub fn tick() {
         s.first = None;
     }
     let cur = s.zones.iter().position(|r| r.contains(pt.x, pt.y));
-    let span = key_held(&z.span_key);
+    let span = bits_held(s.span_bits);
     match (cur, span) {
         (Some(c), true) => {
             let first = *s.first.get_or_insert(c);
@@ -137,6 +165,7 @@ pub fn tick() {
 }
 
 pub fn end(h: HWND) {
+    ACTIVE.store(false, Ordering::Relaxed);
     let mh = MSG_HWND.load(Ordering::SeqCst);
     unsafe {
         let _ = KillTimer(Some(win::hwnd(mh)), ZONES_TIMER);

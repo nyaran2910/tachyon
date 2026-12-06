@@ -70,6 +70,22 @@ pub const TERMINALS: &[&str] = &[
 
 pub const OFFICE: &[&str] = &["WINWORD.EXE", "EXCEL.EXE", "POWERPNT.EXE", "OUTLOOK.EXE", "ONENOTE.EXE"];
 
+pub const BROWSERS: &[&str] = &[
+    "brave.exe",
+    "chrome.exe",
+    "msedge.exe",
+    "firefox.exe",
+    "vivaldi.exe",
+    "opera.exe",
+    "arc.exe",
+    "zen.exe",
+    "floorp.exe",
+    "librewolf.exe",
+    "waterfox.exe",
+    "thorium.exe",
+    "chromium.exe",
+];
+
 fn hk(id: &str, keys: &str, send: &str, desc: &str) -> PresetBinding {
     PresetBinding {
         id: id.into(),
@@ -139,7 +155,8 @@ fn mac_command() -> Vec<PresetBinding> {
         act("cmd-m", "Alt+M", Action::WindowMinimize, "Minimize window"),
         hk("cmd-g", "Alt+G", "F3", "Find next"),
         hk("cmd-shift-g", "Alt+Shift+G", "Shift+F3", "Find previous"),
-        hk("cmd-y", "Alt+Y", "Ctrl+H", "History"),
+        hk_only("cmd-y-browser", "Alt+Y", "Ctrl+H", BROWSERS, "History (browser)"),
+        hk("cmd-y", "Alt+Y", "Ctrl+Y", "Redo"),
         hk("cmd-shift-z", "Alt+Shift+Z", "Ctrl+Shift+Z", "Redo"),
         hk("cmd-period", "Alt+Period", "Escape", "Cancel"),
         hk("cmd-comma", "Alt+Comma", "Ctrl+Comma", "Preferences"),
@@ -148,8 +165,10 @@ fn mac_command() -> Vec<PresetBinding> {
         hk("cmd-equal", "Alt+Equal", "Ctrl+Equal", "Zoom in"),
         hk("cmd-shift-equal", "Alt+Shift+Equal", "Ctrl+Shift+Equal", "Zoom in"),
         hk("cmd-minus", "Alt+Minus", "Ctrl+Minus", "Zoom out"),
-        hk("cmd-lbracket", "Alt+LBracket", "Alt+Left", "Back"),
-        hk("cmd-rbracket", "Alt+RBracket", "Alt+Right", "Forward"),
+        hk_only("cmd-lbracket-browser", "Alt+LBracket", "Alt+Left", BROWSERS, "Back (browser)"),
+        hk_only("cmd-rbracket-browser", "Alt+RBracket", "Alt+Right", BROWSERS, "Forward (browser)"),
+        hk("cmd-lbracket", "Alt+LBracket", "Ctrl+LBracket", "Outdent / bracket"),
+        hk("cmd-rbracket", "Alt+RBracket", "Ctrl+RBracket", "Indent / bracket"),
         hk("cmd-shift-lbracket", "Alt+Shift+LBracket", "Ctrl+Shift+Tab", "Previous tab"),
         hk("cmd-shift-rbracket", "Alt+Shift+RBracket", "Ctrl+Tab", "Next tab"),
         hk("cmd-left", "Alt+Left", "Home", "Line start"),
@@ -208,7 +227,7 @@ fn mac_emacs() -> Vec<PresetBinding> {
         hk("ctrl-p", "Ctrl+P", "Up", "Previous line"),
         hk("ctrl-h", "Ctrl+H", "Backspace", "Delete backward"),
         hk("ctrl-d", "Ctrl+D", "Delete", "Delete forward"),
-        hk("ctrl-k", "Ctrl+K", "Shift+End, Ctrl+X", "Kill to line end"),
+        hk("ctrl-k", "Ctrl+K", "Shift+End, Delete", "Kill to line end"),
         hk("ctrl-y", "Ctrl+Y", "Ctrl+V", "Yank"),
         hk("ctrl-o", "Ctrl+O", "Enter, Left", "Open line"),
         hk("ctrl-v", "Ctrl+V", "PageDown", "Page down"),

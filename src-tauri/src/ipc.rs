@@ -100,14 +100,22 @@ pub fn set_key_tester(on: bool) {
     APP.key_tester.store(on, Ordering::SeqCst);
 }
 
+static CAPTURE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 #[tauri::command]
 pub fn set_key_capture(on: bool) {
+    let seq = CAPTURE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     APP.key_capture.store(on, Ordering::SeqCst);
+    // Reset hook engine state on every capture transition so no half-captured
+    // key or modifier can ever remain stuck after recording a shortcut.
+    crate::hook::reset_state();
     if on {
         // safety net: never leave capture mode on
-        std::thread::spawn(|| {
+        std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_secs(15));
-            APP.key_capture.store(false, Ordering::SeqCst);
+            if CAPTURE_GEN.load(Ordering::SeqCst) == seq && APP.key_capture.swap(false, Ordering::SeqCst) {
+                crate::hook::reset_state();
+            }
         });
     }
 }

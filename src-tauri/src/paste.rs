@@ -66,6 +66,10 @@ pub fn ime_open() -> bool {
 }
 
 pub fn ime_set(open: bool) {
+    // 1. Native Windows 10/11 TSF idempotent VK_IME_ON / VK_IME_OFF (works in WinUI3, UWP,
+    //    Start/Search, Chrome, VS Code, Terminal with both MS-IME and Google Japanese Input).
+    input::send_ime_key(open);
+    // 2. Classic IMM32 fallback for older Win32 apps that don't handle VK_IME_ON/OFF.
     unsafe {
         let ime = ImmGetDefaultIMEWnd(focused());
         if ime.0.is_null() {

@@ -44,7 +44,10 @@ fn send(inputs: &[INPUT]) {
         return;
     }
     unsafe {
-        SendInput(inputs, std::mem::size_of::<INPUT>() as i32);
+        let sent = SendInput(inputs, std::mem::size_of::<INPUT>() as i32) as usize;
+        if sent < inputs.len() {
+            tracing::debug!("SendInput sent {sent}/{} events (UIPI or blocked?)", inputs.len());
+        }
     }
 }
 
@@ -53,8 +56,18 @@ pub fn send_strokes(strokes: &[Stroke]) {
     send(&inputs);
 }
 
-fn is_down(v: u16) -> bool {
+/// Send Windows 10/11 native idempotent IME ON/OFF virtual key.
+pub fn send_ime_key(on: bool) {
+    let k = if on { vk::IME_ON } else { vk::IME_OFF };
+    send_strokes(&[Stroke::down(k), Stroke::up(k)]);
+}
+
+pub fn is_key_down(v: u16) -> bool {
     unsafe { (GetAsyncKeyState(v as i32) as u16 & 0x8000) != 0 }
+}
+
+fn is_down(v: u16) -> bool {
+    is_key_down(v)
 }
 
 /// Physically held modifier VKs right now.
@@ -103,7 +116,8 @@ pub fn combo_strokes_releasing(combo: Combo) -> Vec<Stroke> {
         s.push(Stroke::up(combo.key));
     }
     s.extend(press.iter().rev().map(|p| Stroke::up(*p)));
-    s.extend(release.iter().map(|r| Stroke::down(*r)));
+    // Do NOT re-press released modifiers: re-pressing Alt/Win after sending a combo from
+    // an action/popup/clipboard leaks stuck modifiers and activates menu bars / Start.
     s
 }
 

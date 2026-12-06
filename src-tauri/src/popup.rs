@@ -75,7 +75,7 @@ pub fn open(tool: &str) {
     unsafe {
         let _ = GetCursorPos(&mut pt);
     }
-    if let Some((mon, _)) = wm::monitor_at(pt.x, pt.y) {
+    let pos_size = wm::monitor_at(pt.x, pt.y).map(|(mon, _)| {
         let mut dx = 96u32;
         let mut dy = 96u32;
         unsafe {
@@ -86,36 +86,45 @@ pub fn open(tool: &str) {
         let ph = (lh * scale) as i32;
         let x = mon.work.x + (mon.work.w - pw) / 2;
         let y = mon.work.y + ((mon.work.h - ph) as f64 * 0.32) as i32;
-        let _ = w.set_size(PhysicalSize::new(pw as u32, ph as u32));
-        let _ = w.set_position(PhysicalPosition::new(x, y));
-    }
+        (x, y, pw as u32, ph as u32)
+    });
     *TOOL.lock() = tool.to_string();
-    let _ = w.emit("popup:open", payload);
     *SHOWN_AT.lock() = Some(std::time::Instant::now());
-    let _ = w.show();
-    let _ = w.set_focus();
-    if let Ok(h) = w.hwnd() {
-        wm::force_foreground(h);
-    }
     VISIBLE.store(true, Ordering::SeqCst);
+    let _ = app.run_on_main_thread(move || {
+        if let Some((x, y, pw, ph)) = pos_size {
+            let _ = w.set_size(PhysicalSize::new(pw, ph));
+            let _ = w.set_position(PhysicalPosition::new(x, y));
+        }
+        let _ = w.emit("popup:open", payload);
+        *SHOWN_AT.lock() = Some(std::time::Instant::now());
+        let _ = w.show();
+        let _ = w.set_focus();
+        if let Ok(h) = w.hwnd() {
+            wm::force_foreground(h);
+        }
+    });
 }
 
 pub fn hide(restore_focus: bool) {
     let Some(app) = handle() else { return };
-    if let Some(w) = app.get_webview_window("popup") {
-        let _ = w.emit("popup:hide", ());
-        let _ = w.hide();
-    }
     VISIBLE.store(false, Ordering::SeqCst);
-    if restore_focus {
-        let prev = win::hwnd(prev_hwnd());
-        if !prev.0.is_null() {
-            unsafe {
-                if !SetForegroundWindow(prev).as_bool() {
-                    wm::force_foreground(prev);
+    let prev_val = if restore_focus { prev_hwnd() } else { 0 };
+    if let Some(w) = app.get_webview_window("popup") {
+        let _ = app.run_on_main_thread(move || {
+            let _ = w.emit("popup:hide", ());
+            let _ = w.hide();
+            if prev_val != 0 {
+                let prev = win::hwnd(prev_val);
+                if !prev.0.is_null() {
+                    unsafe {
+                        if !SetForegroundWindow(prev).as_bool() {
+                            wm::force_foreground(prev);
+                        }
+                    }
                 }
             }
-        }
+        });
     }
 }
 

@@ -185,7 +185,7 @@ fn parse_target(s: &str, layer_names: &[String]) -> Result<Target, String> {
     }
     let c = Combo::parse(t)?;
     if c.mods == 0 {
-        Ok(Target::Key(c.key))
+        Ok(Target::Key(keys::canonical_modifier_vk(c.key)))
     } else {
         Ok(Target::Combo(c))
     }
@@ -520,6 +520,9 @@ pub struct Env<'a> {
     pub fg: &'a Foreground,
     /// Character produced by a VK with the current keyboard layout (for snippet keywords).
     pub char_for: &'a dyn Fn(u16, bool) -> Option<char>,
+    /// Whether the OS currently considers a VK down (`GetAsyncKeyState`).
+    /// Used to self-heal if Windows skipped a key-up (Secure Desktop, UAC, Lock).
+    pub os_key_down: &'a dyn Fn(u16) -> bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -530,8 +533,8 @@ enum Down {
     Suppressed,
     /// We injected this logical key instead.
     Mapped(u16),
-    /// A hotkey fired; repeats re-run it.
-    Hotkey(Output2),
+    /// A hotkey fired while `mods` were active.
+    Hotkey { mods: u8, out: Output2 },
     Hyper,
     Layer(usize),
     TapHoldPending,
@@ -556,20 +559,53 @@ enum Pending {
 
 #[derive(Default)]
 pub struct Engine {
+    /// Physically held keys and how we handled their key-down.
     down: HashMap<u16, Down>,
-    /// Modifier VKs (side-specific) the OS currently believes are down.
+    /// Side-specific modifier VKs the OS currently believes are down.
+    /// Kept separate from physical state (`down`) so hotkeys can cleanly release
+    /// OS modifiers without re-pressing them (no Alt/Win menu flicker or stuck keys).
     os_mods: HashSet<u16>,
     hyper: u32,
     layers_active: Vec<usize>,
     toggled_layers: Vec<usize>,
     pending: Option<Pending>,
     paused: bool,
-    /// Alt/Win bits that need a mask keystroke before their release.
+    /// Alt/Win bits that need a mask keystroke before their OS release.
     mask_bits: u8,
     typed: String,
 }
 
 const MASK_PAIR: [Stroke; 2] = [Stroke { vk: vk::MASK, up: false }, Stroke { vk: vk::MASK, up: true }];
+
+fn merge_effects(effects: Vec<Effect>) -> Vec<Effect> {
+    let mut out: Vec<Effect> = Vec::with_capacity(effects.len());
+    for e in effects {
+        match e {
+            Effect::Inject(s) if s.is_empty() => {}
+            Effect::Inject(mut s) => {
+                if let Some(Effect::Inject(prev)) = out.last_mut() {
+                    prev.append(&mut s);
+                } else {
+                    out.push(Effect::Inject(s));
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn has_inject(effects: &[Effect]) -> bool {
+    effects.iter().any(|e| matches!(e, Effect::Inject(s) if !s.is_empty()))
+}
+
+fn prepend_effects(mut pre: Vec<Effect>, mut dec: Decision) -> Decision {
+    if !pre.is_empty() {
+        pre.append(&mut dec.effects);
+        dec.effects = pre;
+    }
+    dec
+}
 
 impl Engine {
     pub fn new() -> Self {
@@ -580,6 +616,10 @@ impl Engine {
         self.paused
     }
 
+    pub fn has_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
     /// Pause/resume from outside (tray, action). Releases anything we hold.
     pub fn set_paused(&mut self, p: bool) -> Vec<Effect> {
         let e = self.release_all();
@@ -587,14 +627,50 @@ impl Engine {
         e
     }
 
-    /// Current modifier bits (incl. virtual Hyper).
+    /// Side-specific modifier VKs currently held according to physical/logical `down` state.
+    fn phys_mod_vks(&self) -> Vec<u16> {
+        let mut v: Vec<u16> = Vec::new();
+        for (&phys, d) in &self.down {
+            let candidate = match d {
+                Down::Passed if keys::is_modifier(phys) => Some(keys::canonical_modifier_vk(phys)),
+                Down::Mapped(l) if keys::is_modifier(*l) => Some(keys::canonical_modifier_vk(*l)),
+                Down::TapHoldHeld(Target::Key(k)) if keys::is_modifier(*k) => Some(keys::canonical_modifier_vk(*k)),
+                _ => None,
+            };
+            if let Some(vkc) = candidate {
+                if !v.contains(&vkc) {
+                    v.push(vkc);
+                }
+            }
+        }
+        v.sort_unstable();
+        v
+    }
+
+    /// Current logical modifier bits (from physical state + any passthrough OS mods + virtual Hyper).
     pub fn mods(&self) -> u8 {
         let mut b = 0;
+        for v in self.phys_mod_vks() {
+            b |= keys::modifier_bit(v).unwrap_or(0);
+        }
         for v in &self.os_mods {
             b |= keys::modifier_bit(*v).unwrap_or(0);
         }
         if self.hyper > 0 {
             b |= m::HYPER;
+        }
+        b
+    }
+
+    /// Modifier bits including a pending TapHold modifier (so emergency stop never misses it).
+    fn mods_including_pending(&self) -> u8 {
+        let mut b = self.mods();
+        if let Some(Pending::TapHold { hold, .. }) = &self.pending {
+            match hold {
+                Target::Key(k) => b |= keys::modifier_bit(*k).unwrap_or(0),
+                Target::Hyper => b |= m::HYPER,
+                _ => {}
+            }
         }
         b
     }
@@ -617,25 +693,26 @@ impl Engine {
         self.typed.clear();
     }
 
-    /// Release everything we injected and forget all state (config reload / pause).
+    /// Release everything we hold in the OS and forget all state (config reload, pause, lock, UAC).
     pub fn release_all(&mut self) -> Vec<Effect> {
         let mut strokes = vec![];
         for (_, d) in self.down.drain() {
             match d {
-                Down::Mapped(l) => strokes.push(Stroke::up(l)),
-                Down::TapHoldHeld(Target::Key(k)) => strokes.push(Stroke::up(k)),
+                Down::Mapped(l) if !keys::is_modifier(l) => strokes.push(Stroke::up(l)),
+                Down::TapHoldHeld(Target::Key(k)) if !keys::is_modifier(k) => strokes.push(Stroke::up(k)),
                 _ => {}
             }
         }
-        // injected modifiers that are not physically held anymore
-        for v in self.os_mods.drain() {
-            if !strokes.iter().any(|s| s.vk == v) {
-                strokes.push(Stroke::up(v));
-            }
+        let mut mods: Vec<u16> = self.os_mods.drain().collect();
+        mods.sort_unstable();
+        let needs_mask = mods
+            .iter()
+            .any(|v| keys::modifier_bit(*v).unwrap_or(0) & (m::ALT | m::WIN) != 0);
+        if needs_mask {
+            strokes.extend(MASK_PAIR);
         }
-        if !strokes.is_empty() {
-            strokes.insert(0, MASK_PAIR[0]);
-            strokes.insert(1, MASK_PAIR[1]);
+        for v in mods {
+            strokes.push(Stroke::up(v));
         }
         self.hyper = 0;
         self.layers_active.clear();
@@ -649,11 +726,68 @@ impl Engine {
         e
     }
 
+    /// Self-heal if Windows dropped a modifier key-up (Secure Desktop, UAC, Lock, etc.).
+    fn reconcile_os_mods(&mut self, env: &Env) {
+        let stale: Vec<u16> = self
+            .os_mods
+            .iter()
+            .copied()
+            .filter(|v| !(env.os_key_down)(*v))
+            .collect();
+        if stale.is_empty() {
+            return;
+        }
+        for v in &stale {
+            self.os_mods.remove(v);
+        }
+        self.down.retain(|&phys, d| match d {
+            Down::Passed if keys::is_modifier(phys) => !stale.contains(&keys::canonical_modifier_vk(phys)),
+            Down::Mapped(l) if keys::is_modifier(*l) => !stale.contains(&keys::canonical_modifier_vk(*l)),
+            Down::TapHoldHeld(Target::Key(k)) if keys::is_modifier(*k) => !stale.contains(&keys::canonical_modifier_vk(*k)),
+            _ => true,
+        });
+        for bit in [m::ALT, m::WIN] {
+            if !self.os_mods.iter().any(|v| keys::modifier_bit(*v) == Some(bit)) {
+                self.mask_bits &= !bit;
+            }
+        }
+    }
+
+    /// Release all modifiers currently held in the OS (with mask if Alt/Win), keeping `self.down` intact.
+    fn release_os_mods(&mut self) -> Vec<Stroke> {
+        if self.os_mods.is_empty() {
+            return vec![];
+        }
+        let mut mods: Vec<u16> = self.os_mods.drain().collect();
+        mods.sort_unstable();
+        let bits = mods.iter().fold(0u8, |b, v| b | keys::modifier_bit(*v).unwrap_or(0));
+        let mut s = Vec::with_capacity(mods.len() + 2);
+        if bits & (m::ALT | m::WIN) != 0 {
+            s.extend(MASK_PAIR);
+            self.mask_bits &= !(bits & (m::ALT | m::WIN));
+        }
+        for v in mods {
+            s.push(Stroke::up(v));
+        }
+        s
+    }
+
+    /// Bring OS modifiers up to date with `phys_mod_vks` before passing a real key to Windows.
+    fn sync_os_mods_for_passthrough(&mut self) -> Vec<Stroke> {
+        let mut s = vec![];
+        for v in self.phys_mod_vks() {
+            if self.os_mods.insert(v) {
+                s.push(Stroke::down(v));
+            }
+        }
+        s
+    }
+
     /// A mouse button went down: resolve pending tap/hold as "hold" (Alt+click etc.).
     pub fn on_mouse_button(&mut self, c: &Compiled) -> Vec<Effect> {
         self.typed.clear();
         match self.pending {
-            Some(Pending::TapHold { .. }) => self.resolve_hold(),
+            Some(Pending::TapHold { .. }) => self.resolve_hold(true),
             Some(Pending::Chord { .. }) => self.flush_chord(c, None),
             None => vec![],
         }
@@ -661,32 +795,43 @@ impl Engine {
 
     /// Something (e.g. a window drag) consumed input while Alt/Win were held.
     pub fn note_consumed(&mut self) {
-        let b = self.mods() & (m::ALT | m::WIN);
+        let b = self.os_mods.iter().fold(0u8, |acc, v| acc | keys::modifier_bit(*v).unwrap_or(0)) & (m::ALT | m::WIN);
         self.mask_bits |= b;
     }
 
     pub fn on_timer(&mut self, c: &Compiled, _env: &Env) -> Vec<Effect> {
         match self.pending {
-            Some(Pending::TapHold { .. }) => self.resolve_hold(),
+            Some(Pending::TapHold { .. }) => self.resolve_hold(true),
             Some(Pending::Chord { .. }) => self.flush_chord(c, None),
             None => vec![Effect::KillTimer],
         }
     }
 
     pub fn on_key(&mut self, c: &Compiled, vkc: u16, is_down: bool, env: &Env) -> Decision {
-        if is_down {
+        let mut dec = if is_down {
             self.key_down(c, vkc, env)
         } else {
             self.key_up(c, vkc, env)
-        }
+        };
+        dec.effects = merge_effects(dec.effects);
+        dec
     }
 
     // ------------------------------------------------------------------ down
 
     fn key_down(&mut self, c: &Compiled, vkc: u16, env: &Env) -> Decision {
-        // emergency stop works even while paused
+        self.reconcile_os_mods(env);
+
+        // emergency stop works even while paused or while a modifier is TapHoldPending
         if let Some(e) = c.emergency {
-            if e.key == vkc && (self.mods() & !m::HYPER) == (e.mods & !m::HYPER) && !self.down.contains_key(&vkc) {
+            let eff_mods = self.mods_including_pending() & !m::HYPER;
+            let want_mods = e.mods & !m::HYPER;
+            let os_fallback_match = want_mods != 0
+                && (want_mods & m::CTRL == 0 || (env.os_key_down)(vk::LCONTROL) || (env.os_key_down)(vk::RCONTROL))
+                && (want_mods & m::ALT == 0 || (env.os_key_down)(vk::LMENU) || (env.os_key_down)(vk::RMENU))
+                && (want_mods & m::SHIFT == 0 || (env.os_key_down)(vk::LSHIFT) || (env.os_key_down)(vk::RSHIFT))
+                && (want_mods & m::WIN == 0 || (env.os_key_down)(vk::LWIN) || (env.os_key_down)(vk::RWIN));
+            if e.key == vkc && (eff_mods == want_mods || os_fallback_match) && !self.down.contains_key(&vkc) {
                 let mut effects = self.release_all();
                 self.paused = !self.paused;
                 self.down.insert(vkc, Down::Suppressed);
@@ -702,7 +847,7 @@ impl Engine {
         let mut pre = vec![];
         match self.pending.clone() {
             Some(Pending::TapHold { vk: pv, .. }) if pv == vkc => return Decision::suppress(vec![]),
-            Some(Pending::TapHold { .. }) => pre.extend(self.resolve_hold()),
+            Some(Pending::TapHold { .. }) => pre.extend(self.resolve_hold(false)),
             Some(Pending::Chord { vk: pv }) if pv == vkc => return Decision::suppress(vec![]),
             Some(Pending::Chord { vk: first }) => {
                 if let Some(rule) = c
@@ -723,30 +868,49 @@ impl Engine {
             None => {}
         }
 
-        // auto-repeat
+        // auto-repeat handling
         if let Some(d) = self.down.get(&vkc).cloned() {
-            let mut dec = match d {
-                Down::Passed => Decision::pass(),
-                Down::Mapped(l) => Decision::suppress(vec![Effect::Inject(vec![Stroke::down(l)])]),
-                Down::Hotkey(o) => {
-                    let e = self.run_output(&o.0);
-                    Decision::suppress(e)
+            match d {
+                Down::Hotkey { mods, out } => {
+                    if self.mods() != mods {
+                        self.down.remove(&vkc);
+                    } else {
+                        let dec = match &out.0 {
+                            Output::Action(_) => Decision::suppress(vec![]),
+                            Output::Send(seq) if seq.iter().all(|cb| keys::is_repeatable_combo(*cb)) => {
+                                let e = self.run_output(&out.0);
+                                Decision::suppress(e)
+                            }
+                            Output::Send(_) => Decision::suppress(vec![]),
+                        };
+                        return prepend_effects(pre, dec);
+                    }
                 }
-                _ => Decision::suppress(vec![]),
-            };
-            if !pre.is_empty() {
-                pre.append(&mut dec.effects);
-                dec.effects = pre;
+                Down::Passed => {
+                    if keys::is_modifier(vkc) {
+                        let cv = keys::canonical_modifier_vk(vkc);
+                        if !self.os_mods.contains(&cv) {
+                            return prepend_effects(pre, Decision::suppress(vec![]));
+                        }
+                    }
+                    if has_inject(&pre) {
+                        return prepend_effects(pre, Decision::suppress(vec![Effect::Inject(vec![Stroke::down(vkc)])]));
+                    }
+                    return prepend_effects(pre, Decision::pass());
+                }
+                Down::Mapped(l) => {
+                    if keys::is_modifier(l) && !self.os_mods.contains(&keys::canonical_modifier_vk(l)) {
+                        return prepend_effects(pre, Decision::suppress(vec![]));
+                    }
+                    return prepend_effects(pre, Decision::suppress(vec![Effect::Inject(vec![Stroke::down(l)])]));
+                }
+                _ => return prepend_effects(pre, Decision::suppress(vec![])),
             }
-            return dec;
         }
 
-        let mut dec = self.process_down(c, vkc, env, true);
-        if !pre.is_empty() {
-            pre.append(&mut dec.effects);
-            dec.effects = pre;
-        }
-        dec
+        let pre_has_inject = has_inject(&pre);
+        let dec = self.process_down(c, vkc, env, true, pre_has_inject);
+        prepend_effects(pre, dec)
     }
 
     fn find_remap<'c>(&self, c: &'c Compiled, vkc: u16, fg: &Foreground) -> Option<&'c RemapRule> {
@@ -771,14 +935,14 @@ impl Engine {
         None
     }
 
-    fn process_down(&mut self, c: &Compiled, vkc: u16, env: &Env, allow_chord: bool) -> Decision {
+    fn process_down(&mut self, c: &Compiled, vkc: u16, env: &Env, allow_chord: bool, pre_has_inject: bool) -> Decision {
         if let Some(rule) = self.find_remap(c, vkc, env.fg) {
             match rule.kind.clone() {
                 RemapKind::Simple(Target::None) => {
                     self.down.insert(vkc, Down::Suppressed);
                     return Decision::suppress(vec![]);
                 }
-                RemapKind::Simple(Target::Key(l)) => return self.logical_down(c, l, vkc, env),
+                RemapKind::Simple(Target::Key(l)) => return self.logical_down(c, l, vkc, env, pre_has_inject),
                 RemapKind::Simple(Target::Combo(cb)) => {
                     self.down.insert(vkc, Down::Suppressed);
                     let e = self.run_output(&Output::Send(vec![cb]));
@@ -810,30 +974,36 @@ impl Engine {
             self.down.insert(vkc, Down::ChordPending);
             return Decision::suppress(vec![Effect::SetTimer(c.chord_ms)]);
         }
-        self.logical_down(c, vkc, vkc, env)
+        self.logical_down(c, vkc, vkc, env, pre_has_inject)
     }
 
-    fn logical_down(&mut self, c: &Compiled, l: u16, phys: u16, env: &Env) -> Decision {
+    fn logical_down(&mut self, c: &Compiled, l: u16, phys: u16, env: &Env, pre_has_inject: bool) -> Decision {
         if keys::is_modifier(l) {
-            self.os_mods.insert(l);
-            if l == phys {
+            let cv = keys::canonical_modifier_vk(l);
+            self.os_mods.insert(cv);
+            if cv == phys && !pre_has_inject {
                 self.down.insert(phys, Down::Passed);
                 return Decision::pass();
             }
-            self.down.insert(phys, Down::Mapped(l));
-            return Decision::suppress(vec![Effect::Inject(vec![Stroke::down(l)])]);
+            self.down.insert(phys, Down::Mapped(cv));
+            return Decision::suppress(vec![Effect::Inject(vec![Stroke::down(cv)])]);
         }
         let mods = self.mods();
         if let Some(rule) = self.find_hotkey(c, l, mods, env.fg) {
             let out = rule.out.clone();
-            self.down.insert(phys, Down::Hotkey(Output2(out.clone())));
+            self.down.insert(
+                phys,
+                Down::Hotkey {
+                    mods,
+                    out: Output2(out.clone()),
+                },
+            );
             self.typed.clear();
             let effects = self.run_output(&out);
             self.note_consumed();
             return Decision::suppress(effects);
         }
         if mods & m::HYPER != 0 {
-            // Hyper+key without a binding: send it with all four real modifiers
             self.down.insert(phys, Down::Suppressed);
             let combo = Combo {
                 mods: m::CTRL | m::ALT | m::SHIFT | m::WIN,
@@ -842,11 +1012,16 @@ impl Engine {
             let e = self.run_output(&Output::Send(vec![combo]));
             return Decision::suppress(e);
         }
+
+        let mut sync = self.sync_os_mods_for_passthrough();
+        let os_bits = self.os_mods.iter().fold(0u8, |b, v| b | keys::modifier_bit(*v).unwrap_or(0));
+        self.mask_bits &= !(os_bits & (m::ALT | m::WIN));
+
         let mut extra = vec![];
         if let Some(e) = self.track_typed(c, l, mods, env) {
             extra.push(e);
         }
-        if l == phys {
+        if l == phys && sync.is_empty() && !pre_has_inject {
             self.down.insert(phys, Down::Passed);
             Decision {
                 suppress: false,
@@ -854,7 +1029,8 @@ impl Engine {
             }
         } else {
             self.down.insert(phys, Down::Mapped(l));
-            let mut e = vec![Effect::Inject(vec![Stroke::down(l)])];
+            sync.push(Stroke::down(l));
+            let mut e = vec![Effect::Inject(sync)];
             e.extend(extra);
             Decision::suppress(e)
         }
@@ -864,8 +1040,14 @@ impl Engine {
 
     fn key_up(&mut self, c: &Compiled, vkc: u16, env: &Env) -> Decision {
         if self.paused || !c.enabled {
-            if self.down.remove(&vkc).is_some() {
-                return Decision::suppress(vec![]);
+            if let Some(d) = self.down.remove(&vkc) {
+                return match d {
+                    Down::Passed => {
+                        self.track_passthrough(vkc, false);
+                        Decision::pass()
+                    }
+                    _ => Decision::suppress(vec![]),
+                };
             }
             self.track_passthrough(vkc, false);
             return Decision::pass();
@@ -885,15 +1067,17 @@ impl Engine {
             _ => {}
         }
         let d = self.down.remove(&vkc);
-        let mut dec = match d {
+        let dec = match d {
             None => {
                 self.track_passthrough(vkc, false);
                 Decision::pass()
             }
             Some(Down::Passed) => {
                 if keys::is_modifier(vkc) {
-                    self.os_mods.remove(&vkc);
-                    if let Some(strokes) = self.masked_release(vkc) {
+                    let cv = keys::canonical_modifier_vk(vkc);
+                    if !self.os_mods.remove(&cv) {
+                        Decision::suppress(vec![])
+                    } else if let Some(strokes) = self.masked_release(cv) {
                         Decision::suppress(vec![Effect::Inject(strokes)])
                     } else {
                         Decision::pass()
@@ -903,13 +1087,17 @@ impl Engine {
                 }
             }
             Some(Down::Mapped(l)) => {
-                let strokes = if keys::is_modifier(l) {
-                    self.os_mods.remove(&l);
-                    self.masked_release(l).unwrap_or_else(|| vec![Stroke::up(l)])
+                if keys::is_modifier(l) {
+                    let cv = keys::canonical_modifier_vk(l);
+                    if !self.os_mods.remove(&cv) {
+                        Decision::suppress(vec![])
+                    } else {
+                        let strokes = self.masked_release(cv).unwrap_or_else(|| vec![Stroke::up(cv)]);
+                        Decision::suppress(vec![Effect::Inject(strokes)])
+                    }
                 } else {
-                    vec![Stroke::up(l)]
-                };
-                Decision::suppress(vec![Effect::Inject(strokes)])
+                    Decision::suppress(vec![Effect::Inject(vec![Stroke::up(l)])])
+                }
             }
             Some(Down::Hyper) => {
                 self.hyper = self.hyper.saturating_sub(1);
@@ -927,18 +1115,13 @@ impl Engine {
             }
             Some(_) => Decision::suppress(vec![]),
         };
-        if !pre.is_empty() {
-            pre.append(&mut dec.effects);
-            dec.effects = pre;
-        }
-        dec
+        prepend_effects(pre, dec)
     }
 
     /// Mask (if needed) then release a modifier VK.
     fn masked_release(&mut self, l: u16) -> Option<Vec<Stroke>> {
         let bit = keys::modifier_bit(l)?;
         if bit & (m::ALT | m::WIN) != 0 && self.mask_bits & bit != 0 {
-            // still held on the other side? keep the bit
             if !self.os_mods.iter().any(|v| keys::modifier_bit(*v) == Some(bit)) {
                 self.mask_bits &= !bit;
             }
@@ -949,34 +1132,55 @@ impl Engine {
 
     fn track_passthrough(&mut self, vkc: u16, down: bool) {
         if keys::is_modifier(vkc) {
+            let cv = keys::canonical_modifier_vk(vkc);
             if down {
-                self.os_mods.insert(vkc);
+                self.os_mods.insert(cv);
             } else {
-                self.os_mods.remove(&vkc);
+                self.os_mods.remove(&cv);
             }
         }
     }
 
     // ------------------------------------------------------------------ tap/hold, chords
 
-    fn resolve_hold(&mut self) -> Vec<Effect> {
+    fn resolve_hold(&mut self, inject_mod: bool) -> Vec<Effect> {
         let Some(Pending::TapHold { vk: pv, hold, .. }) = self.pending.take() else {
             return vec![];
         };
         let mut e = vec![Effect::KillTimer];
-        match &hold {
-            Target::Key(k) => {
-                if keys::is_modifier(*k) {
-                    self.os_mods.insert(*k);
+        let normalized_hold = match hold {
+            Target::Key(k) if keys::is_modifier(k) => {
+                let cv = keys::canonical_modifier_vk(k);
+                if inject_mod {
+                    if self.os_mods.insert(cv) {
+                        let bit = keys::modifier_bit(cv).unwrap_or(0);
+                        if bit & (m::ALT | m::WIN) != 0 {
+                            self.mask_bits |= bit;
+                        }
+                        e.push(Effect::Inject(vec![Stroke::down(cv)]));
+                    }
                 }
-                e.push(Effect::Inject(vec![Stroke::down(*k)]));
+                Target::Key(cv)
             }
-            Target::Hyper => self.hyper += 1,
-            Target::Layer(i) => self.layers_active.push(*i),
-            Target::Combo(cb) => e.extend(self.run_output(&Output::Send(vec![*cb]))),
-            Target::None => {}
-        }
-        self.down.insert(pv, Down::TapHoldHeld(hold));
+            Target::Key(k) => {
+                e.push(Effect::Inject(vec![Stroke::down(k)]));
+                Target::Key(k)
+            }
+            Target::Hyper => {
+                self.hyper += 1;
+                Target::Hyper
+            }
+            Target::Layer(i) => {
+                self.layers_active.push(i);
+                Target::Layer(i)
+            }
+            Target::Combo(cb) => {
+                e.extend(self.run_output(&Output::Send(vec![cb])));
+                Target::Combo(cb)
+            }
+            Target::None => Target::None,
+        };
+        self.down.insert(pv, Down::TapHoldHeld(normalized_hold));
         e
     }
 
@@ -984,13 +1188,12 @@ impl Engine {
         match t {
             Target::Key(k) => {
                 if keys::is_modifier(*k) {
-                    self.os_mods.remove(k);
-                    // a modifier held alone and released: always mask (no menu / Start)
-                    let bit = keys::modifier_bit(*k).unwrap_or(0);
-                    if bit & (m::ALT | m::WIN) != 0 {
-                        self.mask_bits &= !bit;
-                        return vec![Effect::Inject(vec![MASK_PAIR[0], MASK_PAIR[1], Stroke::up(*k)])];
+                    let cv = keys::canonical_modifier_vk(*k);
+                    if !self.os_mods.remove(&cv) {
+                        return vec![];
                     }
+                    let strokes = self.masked_release(cv).unwrap_or_else(|| vec![Stroke::up(cv)]);
+                    return vec![Effect::Inject(strokes)];
                 }
                 vec![Effect::Inject(vec![Stroke::up(*k)])]
             }
@@ -1029,15 +1232,16 @@ impl Engine {
         let mut e = vec![Effect::KillTimer];
         let fg = Foreground::default();
         let nochar = |_: u16, _: bool| None;
+        let always_down = |_: u16| true;
         let fallback = Env {
             fg: &fg,
             char_for: &nochar,
+            os_key_down: &always_down,
         };
         let env = env.unwrap_or(&fallback);
-        let dec = self.process_down(c, first, env, false);
+        let dec = self.process_down(c, first, env, false, true);
         e.extend(dec.effects);
         if !dec.suppress {
-            // the original event was swallowed: inject it now
             e.push(Effect::Inject(vec![Stroke::down(first)]));
         }
         e
@@ -1047,28 +1251,44 @@ impl Engine {
 
     fn run_output(&mut self, out: &Output) -> Vec<Effect> {
         match out {
-            Output::Action(a) => vec![Effect::Run(a.clone())],
+            Output::Action(a) => {
+                let mut e = vec![];
+                let rel = self.release_os_mods();
+                if !rel.is_empty() {
+                    e.push(Effect::Inject(rel));
+                }
+                e.push(Effect::Run(a.clone()));
+                e
+            }
             Output::Send(seq) => {
                 let mut strokes = vec![];
                 for combo in seq {
                     strokes.extend(self.combo_strokes(*combo));
                 }
-                vec![Effect::Inject(strokes)]
+                if strokes.is_empty() {
+                    vec![]
+                } else {
+                    vec![Effect::Inject(strokes)]
+                }
             }
         }
     }
 
-    /// Keystrokes for `combo`, temporarily releasing held modifiers that are not part of it.
+    /// Keystrokes for `combo`, cleanly releasing OS-held modifiers that are not part of it
+    /// WITHOUT re-pressing them afterwards (physical state stays in `self.down`).
     pub fn combo_strokes(&mut self, combo: Combo) -> Vec<Stroke> {
         let target = combo.mods & !m::HYPER;
         let mut held: Vec<u16> = self.os_mods.iter().copied().collect();
-        held.sort();
-        let held_bits = held.iter().fold(0u8, |b, v| b | keys::modifier_bit(*v).unwrap_or(0));
+        held.sort_unstable();
         let release: Vec<u16> = held
             .iter()
             .copied()
             .filter(|v| target & keys::modifier_bit(*v).unwrap_or(0) == 0)
             .collect();
+        for r in &release {
+            self.os_mods.remove(r);
+        }
+        let held_bits = self.os_mods.iter().fold(0u8, |b, v| b | keys::modifier_bit(*v).unwrap_or(0));
         let press: Vec<u16> = [m::CTRL, m::ALT, m::SHIFT, m::WIN]
             .into_iter()
             .filter(|b| target & b != 0 && held_bits & b == 0)
@@ -1078,8 +1298,7 @@ impl Engine {
         let release_bits = release.iter().fold(0u8, |b, v| b | keys::modifier_bit(*v).unwrap_or(0));
         if release_bits & (m::ALT | m::WIN) != 0 {
             s.extend(MASK_PAIR);
-            // they are re-pressed afterwards, so their final release must be masked too
-            self.mask_bits |= release_bits & (m::ALT | m::WIN);
+            self.mask_bits &= !(release_bits & (m::ALT | m::WIN));
         }
         for r in &release {
             s.push(Stroke::up(*r));
@@ -1093,9 +1312,6 @@ impl Engine {
         }
         for p in press.iter().rev() {
             s.push(Stroke::up(*p));
-        }
-        for r in &release {
-            s.push(Stroke::down(*r));
         }
         s
     }
@@ -1151,6 +1367,8 @@ mod tests {
     const H: u16 = 0x48;
     const J: u16 = 0x4A;
     const K: u16 = 0x4B;
+    const Q: u16 = 0x51;
+    const V: u16 = 0x56;
     const ONE: u16 = 0x31;
 
     fn base_cfg() -> Config {
@@ -1173,6 +1391,7 @@ mod tests {
                     None
                 }
             },
+            os_key_down: &|_| true,
         }
     }
 
@@ -1203,7 +1422,7 @@ mod tests {
     }
 
     #[test]
-    fn mac_alt_c_sends_ctrl_c_and_masks_alt_release() {
+    fn mac_alt_c_then_v_never_represses_alt() {
         let mut cfg = base_cfg();
         cfg.keyboard.presets.insert(
             "macCommand".into(),
@@ -1233,16 +1452,24 @@ mod tests {
                 Stroke::down(C),
                 Stroke::up(C),
                 Stroke::up(vk::LCONTROL),
-                Stroke::down(vk::LMENU)
             ]
         );
         assert!(e.on_key(&c, C, false, &env).suppress);
-        let d = e.on_key(&c, vk::LMENU, false, &env);
+        let d = e.on_key(&c, V, true, &env);
         assert!(d.suppress);
         assert_eq!(
             strokes(&d),
-            vec![Stroke::down(vk::MASK), Stroke::up(vk::MASK), Stroke::up(vk::LMENU)]
+            vec![
+                Stroke::down(vk::LCONTROL),
+                Stroke::down(V),
+                Stroke::up(V),
+                Stroke::up(vk::LCONTROL),
+            ]
         );
+        assert!(e.on_key(&c, V, false, &env).suppress);
+        let d = e.on_key(&c, vk::LMENU, false, &env);
+        assert!(d.suppress);
+        assert!(strokes(&d).is_empty());
     }
 
     #[test]
@@ -1290,6 +1517,7 @@ mod tests {
         e.on_key(&c, vk::LCONTROL, true, &env);
         let d = e.on_key(&c, ONE, true, &env);
         assert_eq!(runs(&d), vec![Action::DesktopSwitch { index: 1 }]);
+        assert_eq!(strokes(&d), vec![Stroke::up(vk::LCONTROL)]);
 
         let mut e = Engine::new();
         let fg = Foreground {
@@ -1302,7 +1530,7 @@ mod tests {
     }
 
     #[test]
-    fn tap_hold_tap_and_hold() {
+    fn tap_hold_ordering_and_lazy_resolution() {
         let mut cfg = base_cfg();
         cfg.keyboard.remaps.push(Remap {
             from: "CapsLock".into(),
@@ -1319,23 +1547,24 @@ mod tests {
         assert!(d.suppress && d.effects.contains(&Effect::SetTimer(200)));
         let d = e.on_key(&c, vk::CAPITAL, false, &env);
         assert_eq!(strokes(&d), vec![Stroke::down(vk::ESCAPE), Stroke::up(vk::ESCAPE)]);
-        // hold via other key
+        // hold via other key: MUST suppress A and inject [LCONTROL DOWN, A DOWN] atomically!
         let d = e.on_key(&c, vk::CAPITAL, true, &env);
         assert!(d.suppress);
         let d = e.on_key(&c, A, true, &env);
-        assert!(!d.suppress, "A passes with Ctrl injected before it");
-        assert_eq!(strokes(&d), vec![Stroke::down(0x11)]);
-        e.on_key(&c, A, false, &env);
+        assert!(d.suppress, "must suppress raw A so LCONTROL DOWN arrives strictly before A DOWN");
+        assert_eq!(strokes(&d), vec![Stroke::down(vk::LCONTROL), Stroke::down(A)]);
+        let d = e.on_key(&c, A, false, &env);
+        assert_eq!(strokes(&d), vec![Stroke::up(A)]);
         let d = e.on_key(&c, vk::CAPITAL, false, &env);
-        assert_eq!(strokes(&d), vec![Stroke::up(0x11)]);
+        assert_eq!(strokes(&d), vec![Stroke::up(vk::LCONTROL)]);
         // hold via timer
         e.on_key(&c, vk::CAPITAL, true, &env);
         let eff = e.on_timer(&c, &env);
-        assert!(eff.contains(&Effect::Inject(vec![Stroke::down(0x11)])));
+        assert!(eff.contains(&Effect::Inject(vec![Stroke::down(vk::LCONTROL)])));
     }
 
     #[test]
-    fn ime_tap_alt() {
+    fn ime_tap_alt_with_hotkeys_and_alt_tab() {
         let mut cfg = base_cfg();
         cfg.keyboard.presets.insert(
             "macIme".into(),
@@ -1355,26 +1584,93 @@ mod tests {
         let fg = Foreground::default();
         let env = env_for(&fg);
         let mut e = Engine::new();
+
+        // 1. Quick tap LAlt -> IMEOff, never touches OS LMENU
         e.on_key(&c, vk::LMENU, true, &env);
         let d = e.on_key(&c, vk::LMENU, false, &env);
         assert_eq!(strokes(&d), vec![Stroke::down(vk::IME_OFF), Stroke::up(vk::IME_OFF)]);
-        // Alt (held via tap/hold) + C -> Ctrl+C
+
+        // 2. Fast LAlt + Space -> opens launcher, ZERO LMENU ever sent to OS!
+        e.on_key(&c, vk::LMENU, true, &env);
+        let d = e.on_key(&c, vk::SPACE, true, &env);
+        assert!(d.suppress);
+        assert!(strokes(&d).is_empty(), "OS should never see LMENU for Alt+Space");
+        assert_eq!(runs(&d), vec![Action::ToolOpen { tool: "apps".into() }]);
+        // Holding Space (auto-repeat) must NOT re-trigger launcher!
+        let d_rep = e.on_key(&c, vk::SPACE, true, &env);
+        assert!(d_rep.suppress && runs(&d_rep).is_empty());
+        e.on_key(&c, vk::SPACE, false, &env);
+        let d_up = e.on_key(&c, vk::LMENU, false, &env);
+        assert!(d_up.suppress && strokes(&d_up).is_empty());
+
+        // 3. Fast LAlt + C -> Ctrl+C directly, ZERO LMENU ever sent to OS!
         e.on_key(&c, vk::LMENU, true, &env);
         let d = e.on_key(&c, C, true, &env);
-        let s = strokes(&d);
-        assert_eq!(s[0], Stroke::down(vk::LMENU));
-        assert!(s.contains(&Stroke::down(vk::LCONTROL)));
-        e.on_key(&c, C, false, &env);
-        let d = e.on_key(&c, vk::LMENU, false, &env);
         assert_eq!(
             strokes(&d),
-            vec![Stroke::down(vk::MASK), Stroke::up(vk::MASK), Stroke::up(vk::LMENU)]
+            vec![
+                Stroke::down(vk::LCONTROL),
+                Stroke::down(C),
+                Stroke::up(C),
+                Stroke::up(vk::LCONTROL),
+            ]
         );
+        e.on_key(&c, C, false, &env);
+        let d = e.on_key(&c, vk::LMENU, false, &env);
+        assert!(strokes(&d).is_empty());
+
+        // 4. Fast LAlt + Tab -> atomically injects [LMENU DOWN, TAB DOWN], release is clean LMENU UP (no MASK!)
+        e.on_key(&c, vk::LMENU, true, &env);
+        let d = e.on_key(&c, vk::TAB, true, &env);
+        assert!(d.suppress);
+        assert_eq!(strokes(&d), vec![Stroke::down(vk::LMENU), Stroke::down(vk::TAB)]);
+        let d = e.on_key(&c, vk::TAB, false, &env);
+        assert_eq!(strokes(&d), vec![Stroke::up(vk::TAB)]);
+        let d = e.on_key(&c, vk::LMENU, false, &env);
+        assert_eq!(strokes(&d), vec![Stroke::up(vk::LMENU)]);
     }
 
     #[test]
-    fn emacs_ctrl_h_repeat() {
+    fn self_heals_dropped_modifier_or_hotkey_keyup() {
+        let cfg = base_cfg();
+        let c = Compiled::compile(&cfg, &[]);
+        let fg = Foreground::default();
+        let mut e = Engine::new();
+
+        // Alt+Space triggers launcher; Alt released, Space key-up dropped!
+        let down_env = env_for(&fg);
+        e.on_key(&c, vk::LMENU, true, &down_env);
+        let d = e.on_key(&c, vk::SPACE, true, &down_env);
+        assert_eq!(runs(&d), vec![Action::ToolOpen { tool: "apps".into() }]);
+        e.on_key(&c, vk::LMENU, false, &down_env);
+        // Pressing plain Space now MUST pass through as normal Space, NOT open launcher!
+        let d = e.on_key(&c, vk::SPACE, true, &down_env);
+        assert!(!d.suppress, "stale Space hotkey entry must self-heal");
+        assert!(runs(&d).is_empty());
+
+        // Ctrl stuck in os_mods when OS reports Ctrl is NOT down (e.g. Lock/UAC)
+        let mut e2 = Engine::new();
+        e2.on_key(&c, vk::LCONTROL, true, &down_env);
+        let healed_env = Env {
+            fg: &fg,
+            char_for: &|_, _| None,
+            os_key_down: &|_| false,
+        };
+        let d = e2.on_key(&c, ONE, true, &healed_env);
+        assert!(!d.suppress, "stale LCONTROL in os_mods must be purged via os_key_down");
+        assert!(runs(&d).is_empty());
+    }
+
+    #[test]
+    fn destructive_send_does_not_repeat_but_emacs_h_does() {
         let mut cfg = base_cfg();
+        cfg.keyboard.presets.insert(
+            "macCommand".into(),
+            PresetConfig {
+                enabled: true,
+                ..Default::default()
+            },
+        );
         cfg.keyboard.presets.insert(
             "macEmacs".into(),
             PresetConfig {
@@ -1386,6 +1682,17 @@ mod tests {
         let fg = Foreground::default();
         let env = env_for(&fg);
         let mut e = Engine::new();
+
+        // Alt+Q -> Alt+F4 must NOT repeat when held
+        e.on_key(&c, vk::LMENU, true, &env);
+        let d1 = e.on_key(&c, Q, true, &env);
+        let d2 = e.on_key(&c, Q, true, &env);
+        assert!(!strokes(&d1).is_empty());
+        assert!(strokes(&d2).is_empty(), "Alt+Q (Alt+F4) must not auto-repeat");
+        e.on_key(&c, Q, false, &env);
+        e.on_key(&c, vk::LMENU, false, &env);
+
+        // Ctrl+H -> Backspace MUST repeat when held
         e.on_key(&c, vk::LCONTROL, true, &env);
         let d1 = e.on_key(&c, H, true, &env);
         let d2 = e.on_key(&c, H, true, &env);
@@ -1415,7 +1722,7 @@ mod tests {
         e.on_key(&c, J, true, &env);
         let eff = e.on_timer(&c, &env);
         assert!(eff.contains(&Effect::Inject(vec![Stroke::down(J)])));
-        assert!(!e.on_key(&c, J, false, &env).suppress);
+        assert!(e.on_key(&c, J, false, &env).suppress);
     }
 
     #[test]
@@ -1446,8 +1753,15 @@ mod tests {
     }
 
     #[test]
-    fn emergency_stop_pauses() {
+    fn emergency_stop_pauses_even_with_taphold_alt() {
         let mut cfg = base_cfg();
+        cfg.keyboard.presets.insert(
+            "macIme".into(),
+            PresetConfig {
+                enabled: true,
+                ..Default::default()
+            },
+        );
         cfg.keyboard.hotkeys.push(Hotkey {
             keys: "A".into(),
             send: Some("B".into()),
@@ -1459,7 +1773,8 @@ mod tests {
         let mut e = Engine::new();
         assert!(e.on_key(&c, A, true, &env).suppress);
         e.on_key(&c, A, false, &env);
-        for k in [vk::LCONTROL, vk::LMENU, vk::LSHIFT] {
+        // Press Ctrl, Shift, then LAlt (still TapHoldPending!), then Escape!
+        for k in [vk::LCONTROL, vk::LSHIFT, vk::LMENU] {
             e.on_key(&c, k, true, &env);
         }
         let d = e.on_key(&c, vk::ESCAPE, true, &env);

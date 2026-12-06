@@ -76,8 +76,8 @@
     "enabled": true,
     "devices": [],
     "gestures": {
-      "enabled": true,
-      "trigger": "Shift",
+      "enabled": false,
+      "trigger": "RButton",
       "thresholdPx": 80,
       "bindings": {
         "Up": "window.toggleMaximize",
@@ -129,7 +129,8 @@
     },
     "excludeProcesses": [
       "brave.exe", "chrome.exe", "msedge.exe", "firefox.exe", "vivaldi.exe", "opera.exe", "arc.exe",
-      "zen.exe", "floorp.exe", "librewolf.exe", "waterfox.exe", "thorium.exe", "chromium.exe"
+      "zen.exe", "floorp.exe", "librewolf.exe", "waterfox.exe", "thorium.exe", "chromium.exe",
+      "tachyon.exe"
     ],
     "wrapAround": false,
     "rules": []

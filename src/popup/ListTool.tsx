@@ -56,7 +56,7 @@ export function ListTool({ tool }: { tool: string }) {
       setStatus(r.status);
       if (keepSelection && selectedId.current) {
         const i = r.items.findIndex((it) => it.id === selectedId.current);
-        setSel(i >= 0 ? i : Math.min(sel, Math.max(0, r.items.length - 1)));
+        setSel((prev) => (i >= 0 ? i : Math.min(prev, Math.max(0, r.items.length - 1))));
       } else setSel(0);
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -108,7 +108,13 @@ export function ListTool({ tool }: { tool: string }) {
     const f = () => inputRef.current?.focus();
     window.addEventListener("focus", f);
     f();
-    return () => window.removeEventListener("focus", f);
+    const raf = requestAnimationFrame(f);
+    const t = setTimeout(f, 40);
+    return () => {
+      window.removeEventListener("focus", f);
+      cancelAnimationFrame(raf);
+      clearTimeout(t);
+    };
   }, []);
 
   const flash = (m?: string) => {
@@ -146,7 +152,7 @@ export function ListTool({ tool }: { tool: string }) {
       setSel((s) => Math.min(items.length - 1, s + 8));
     } else if (e.key === "PageUp") {
       setSel((s) => Math.max(0, s - 8));
-    } else if (e.ctrlKey && e.key.toLowerCase() === "k") {
+    } else if ((e.ctrlKey || e.altKey) && e.key.toLowerCase() === "k") {
       setPanelSel(0);
       setPanel(true);
     } else {

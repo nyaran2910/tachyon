@@ -8,11 +8,26 @@ use crate::state::{APP, Job, dispatch};
 use crate::{hook, paths, rawinput, tray};
 use notify::{RecursiveMode, Watcher};
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tachyon_core::config::{Config, DEFAULT_CONFIG_JSON};
 use tachyon_core::engine::Compiled;
 use tachyon_core::snippets::{DEFAULT_SNIPPETS_JSON, Snippet, SnippetsFile};
 use tauri::Emitter;
+
+static IGNORE_WATCH_UNTIL: AtomicU64 = AtomicU64::new(0);
+static INITIAL_RELOAD_DONE: AtomicBool = AtomicBool::new(false);
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn ignore_watch_for(ms: u64) {
+    IGNORE_WATCH_UNTIL.store(now_ms() + ms, Ordering::SeqCst);
+}
 
 /// Create missing files and write the JSON schemas. Returns true on first run.
 pub fn init() -> bool {
@@ -34,6 +49,8 @@ pub fn init() -> bool {
 }
 
 pub fn reload() {
+    let prev_cfg = APP.config.load_full();
+    let is_first = !INITIAL_RELOAD_DONE.swap(true, Ordering::SeqCst);
     let mut status_changed = false;
     match std::fs::read_to_string(paths::config_file()) {
         Ok(text) => match Config::from_json_str(&text) {
@@ -73,12 +90,22 @@ pub fn reload() {
     APP.compiled.store(Arc::new(compiled));
     hook::notify_reload();
     rawinput::reapply();
-    crate::tools::folders::invalidate();
-    if cfg.virtual_desktops.enabled {
+    let folders_changed = is_first
+        || serde_json::to_string(&prev_cfg.tools.folders).ok() != serde_json::to_string(&cfg.tools.folders).ok();
+    if folders_changed {
+        crate::tools::folders::invalidate();
+    }
+    let vd_changed = is_first
+        || prev_cfg.virtual_desktops.enabled != cfg.virtual_desktops.enabled
+        || prev_cfg.virtual_desktops.count != cfg.virtual_desktops.count
+        || prev_cfg.virtual_desktops.names != cfg.virtual_desktops.names;
+    if cfg.virtual_desktops.enabled && vd_changed {
         let n = cfg.virtual_desktops.count;
         std::thread::spawn(move || crate::desktops::ensure(n));
     }
-    crate::autostart::sync(cfg.general.launch_at_login);
+    if is_first || prev_cfg.general.launch_at_login != cfg.general.launch_at_login {
+        crate::autostart::sync(cfg.general.launch_at_login);
+    }
     if let Some(h) = crate::state::handle() {
         let _ = h.emit("config-changed", ());
     }
@@ -116,6 +143,9 @@ pub fn watch() {
                 // debounce bursts (editors write several times)
                 std::thread::sleep(Duration::from_millis(150));
                 while rx.try_recv().is_ok() {}
+                if now_ms() < IGNORE_WATCH_UNTIL.load(Ordering::SeqCst) {
+                    continue;
+                }
                 tracing::info!("config changed on disk, reloading");
                 reload();
             }
@@ -129,6 +159,7 @@ pub fn raw_text() -> String {
 
 pub fn save_text(text: &str) -> Result<(), String> {
     Config::from_json_str(text).map_err(|e| e.to_string())?;
+    ignore_watch_for(600);
     paths::write_atomic(&paths::config_file(), text).map_err(|e| e.to_string())?;
     reload();
     Ok(())
@@ -147,6 +178,7 @@ pub fn save_snippets(f: &SnippetsFile) -> Result<(), String> {
     }
     let mut text = serde_json::to_string_pretty(&f).map_err(|e| e.to_string())?;
     text.push('\n');
+    ignore_watch_for(600);
     paths::write_atomic(&paths::snippets_file(), &text).map_err(|e| e.to_string())?;
     reload();
     Ok(())
